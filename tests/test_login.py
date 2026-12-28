@@ -88,8 +88,12 @@ missing_cli.stop()
 bb.shutil.which = lambda name: "/usr/bin/codex" if name == "codex" else None
 
 
-def fake_cli(argv, timeout=120, include_stderr=False, *, input_text=None):
+def fake_cli(argv, timeout=120, include_stderr=False, *, input_text=None, on_start=None, on_output=None):
     cli_calls.append(argv)
+    if on_start is not None:
+        on_start()
+    if on_output is not None:
+        on_output()
     assert argv[0].endswith("codex")
     if argv[1:] == ["login", "status"]:
         assert include_stderr and input_text is None
