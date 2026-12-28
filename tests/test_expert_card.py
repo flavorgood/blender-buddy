@@ -120,10 +120,14 @@ assert bb._card_clamp_scroll(3, 2, 4) == 0
 print("CARD_PASS wrap, field view and scroll math")
 
 # --- status line truth ----------------------------------------------
-bb._EXPERT_JOB.update(busy=True, started=time.monotonic(), limit=140)
+bb._EXPERT_JOB.update(busy=True, kind="ask", started=time.monotonic(), limit=140, timing={"codex_first_output": time.monotonic()})
 try:
     status = bb._card_status_text({"service": "CODEX", "key": "", "url": "", "model": ""})
-    assert "Waiting for the expert" in status and "of 140s" in status and "Esc" in status
+    assert "Codex is running" in status and "0s" in status
+    assert bb._card_sync_content(ctx, 400) == ([], "wait")
+    wait = bb._card_layout((10, 20, 500, 400), footer="wait")
+    x0, y0, x1, y1 = wait["btn_stop"]
+    assert bb._card_hit(wait, (x0+x1)/2, (y0+y1)/2) == "btn_stop"
 finally:
     bb._EXPERT_JOB["busy"] = False
 assert "Ready" in bb._card_status_text(

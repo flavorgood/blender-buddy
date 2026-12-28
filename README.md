@@ -92,9 +92,30 @@ Honest scope, in plain words:
   held, the follower needing no memories of its own.
   They are first pieces of
   the craft, not the whole of it.
-- **The other crafts are not covered yet.** Buddy does
-  not teach them, and nothing here should be read as if
-  it does.
+- **Materials has its first guided piece** (in the development tree):
+  Paint two different surfaces teaches actual face assignments,
+  contrasting colours, and matte versus shiny roughness with direct
+  Principled materials. It is not the whole materials craft.
+- **Lighting has its first guided piece** (in the development tree):
+  Light a shape from two sides teaches framing one subject, aiming
+  an actual area light, then adding a weaker independently aimed fill
+  on the other side. It checks placement/aim and a power-distance
+  settings comparison, not rendered illumination or artistic judgment.
+- **UV layout has its first guided piece** (in the development tree):
+  Unwrap a sheet into two texture islands teaches marking a real
+  seam, unwrapping the connected surface and checking two distinct
+  non-overlapping islands in the active UV map. It is not the whole
+  UV layout or texturing craft.
+- **Rigging has its first dedicated skinning piece** (in the development tree):
+  Bend one mesh with two skeleton bones teaches a connected deform
+  skeleton, normalized vertex weights and actual evaluated mesh bending
+  in a pose. This is not another animation or the whole rigging craft.
+- **Geometry Nodes has its first guided piece** (in the development tree):
+  Repeat a shape with Geometry Nodes teaches a real Mesh Line,
+  Instance on Points and Realize Instances graph, with three
+  evaluated copies of one unchanged source mesh. It is not the
+  whole procedural modeling craft.
+- **The remaining crafts are not covered yet.**
 - The Donut also includes a little sculpting near the end —
   smoothing the icing — as a finishing touch inside a modeling
   project. The sculpting flow above is the actual first
@@ -706,17 +727,17 @@ picture, save, send it out.
 Blender Buddy supports Blender 4.2 or newer. Download the package for your
 installation from [GitHub Releases](https://github.com/flavorgood/blender-buddy/releases/latest).
 
-- **Extension** (recommended). For 3.3.0, download
-  [blender_buddy_v3.3.0_extension.zip](https://github.com/flavorgood/blender-buddy/releases/download/v3.3.0/blender_buddy_v3.3.0_extension.zip). Open **Edit → Preferences → Get
+- **Extension** (recommended). For the current public release 3.85.0, download
+  [blender_buddy_v3.85.0_extension.zip](https://github.com/flavorgood/blender-buddy/releases/download/v3.85.0/blender_buddy_v3.85.0_extension.zip). Open **Edit → Preferences → Get
   Extensions**, use the upper-right menu, and choose **Install from Disk**.
   Select the downloaded ZIP and confirm. To update an existing extension,
   select the same local repository you used before. Check that Blender Buddy
-  shows version 3.3.0 in Preferences.
-- **Classic add-on**. Download [blender_buddy_v3.3.0.zip](https://github.com/flavorgood/blender-buddy/releases/download/v3.3.0/blender_buddy_v3.3.0.zip). In **Edit →
+  shows version 3.85.0 in Preferences.
+- **Classic add-on**. Download [blender_buddy_v3.85.0.zip](https://github.com/flavorgood/blender-buddy/releases/download/v3.85.0/blender_buddy_v3.85.0.zip). In **Edit →
   Preferences → Add-ons**, use the install-from-disk control to select the ZIP.
   Enable **Blender Buddy**. Use the same installation format for future updates.
 - **Single-file add-on**. Download the tagged
-  [blender_buddy.py](https://raw.githubusercontent.com/flavorgood/blender-buddy/v3.3.0/blender_buddy.py)
+  [blender_buddy.py](https://raw.githubusercontent.com/flavorgood/blender-buddy/v3.85.0/blender_buddy.py)
   and use the classic add-on installation steps with the Python file.
 
 The GitHub ZIP is a manual update. If you have work open or the Expert is
@@ -726,7 +747,9 @@ already loaded. You can try the updated Expert in the second process without
 saving a project.
 
 In the 3D Viewport, press **N**, open the **Blender Buddy** tab, and choose
-**Open Buddy Expert**.
+**Open Buddy Expert**. In the development tree, you can also choose **Work on my own project**.
+
+The own-project entry and the five new guided craft pieces described above are development-tree features, not part of the tagged 3.85.0 release. The public download links above continue to install that released version. In the development tree, enter your goal, optionally add a local reference image, find tools in your own words, make the mesh yourself, check the picked mesh, and choose where to save the editable Blender file or export the checked mesh as GLB. Buddy packs the reference into the saved Blender file and preserves the goal and checked mesh. The optional Expert uses your existing connection; reference images stay local and are not sent by this feature. No model is automatically made by starting a project.
 
 ## Try this first (day-1 path)
 

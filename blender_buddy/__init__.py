@@ -44,7 +44,8 @@ from difflib import SequenceMatcher
 
 import bpy
 from bpy.props import (BoolProperty, EnumProperty, IntProperty,
-                       StringProperty)
+                       StringProperty, PointerProperty)
+from bpy_extras.io_utils import ImportHelper, ExportHelper
 from bpy.types import AddonPreferences, Menu, Operator, Panel, WorkSpaceTool
 
 bl_info = {
@@ -286,6 +287,14 @@ ACTIONS = [
          does="The opposite: every face looks flat and distinct, like cut metal or a gemstone.",
          real="Shade Flat", key="right-click menu", icon="",
          kind="op", target="object.shade_flat", needs="object", words="shade flat faceted crisp panels"),
+    dict(id="uv_mark_seam", section="6. Make it look right",
+         plain="Mark where the texture skin opens",
+         does="Marks the picked edges as cut lines for flattening the surface into a picture. It does not cut or separate the actual mesh.",
+         real="Mark Seam", key="Ctrl+E", icon="", kind="op", target="mesh.mark_seam", args={"clear":False}, needs="edit", words="uv texture seam mark cut skin"),
+    dict(id="uv_unwrap_skin", section="6. Make it look right",
+         plain="Flatten the texture skin",
+         does="Unwraps the picked faces into a flat UV layout using the marked seams, without changing the shape itself.",
+         real="Unwrap", key="U", icon="", kind="op", target="uv.unwrap", args={"method":"ANGLE_BASED"}, needs="edit", words="uv unwrap flatten texture islands coordinates"),
     dict(id="give_colour", section="6. Make it look right",
          plain="Give it a colour",
          does="Paints the picked thing red, so you can see colours are just a coating you can change any time. Change the colour later in the Material tab.",
@@ -350,11 +359,20 @@ ACTIONS = [
          does="A single point of light, like a bulb: glows in all directions and fades with distance.",
          real="Point Light", key="Shift+A", icon="",
          kind="op", target="object.light_add", args={"type": "POINT"}, words="point light bulb lamp glow indoor"),
+    dict(id="add_area_light", section="8. More shapes",
+         plain="Add a softbox light",
+         does="An area light spreads light across a panel, making broader highlights and softer shadows than a tiny point. Move it and aim its front at the subject.",
+         real="Area Light", key="Shift+A", icon="LIGHT_AREA",
+         kind="op", target="object.light_add", args={"type": "AREA"}, words="softbox area light panel studio key fill"),
     dict(id="add_camera", section="8. More shapes",
          plain="Add a camera",
          does="The picture Blender takes is seen through a camera. No camera, no picture. You move it like any other thing.",
          real="Camera", key="Shift+A", icon="",
          kind="op", target="object.camera_add", words="camera photo picture render view shot"),
+    dict(id="add_skeleton", section="8. More shapes",
+         plain="Add a skeleton bone",
+         does="Adds an armature with one bone. The bones can be joined into a skeleton and weighted to move a flexible mesh.",
+         real="Armature", key="Shift+A", icon="ARMATURE_DATA", kind="op", target="object.armature_add", words="rig skeleton armature skin bones"),
     dict(id="add_handle", section="8. More shapes",
          plain="Add an invisible handle",
          does="An empty marker that shows in your workspace but never in the picture. Other things can be attached to it, aim at it, or mirror around it.",
@@ -593,7 +611,12 @@ for _a in ACTIONS:
     if _a["section"] not in SECTIONS:
         SECTIONS.append(_a["section"])
 
-ACTIONS_BY_ID = {a["id"]: a for a in ACTIONS}
+_EXPERT_TASK_ACTIONS = [
+    dict(id="reshape_as_sphere", plain="Fit a sphere modifier to the selected mesh",
+         kind="custom", target="reshape_as_sphere", needs="object"),
+]
+
+ACTIONS_BY_ID = {a["id"]: a for a in ACTIONS + _EXPERT_TASK_ACTIONS}
 
 _DONE = {
     "op": "Done - {plain}.",
@@ -696,7 +719,7 @@ def _self_check(actions=None):
     """Check actions (default: the whole catalogue) against this
     Blender. Returns [{'id', 'plain', 'reason'}] for the ones that no
     longer match it."""
-    acts = ACTIONS if actions is None else actions
+    acts = ACTIONS_BY_ID.values() if actions is None else actions
     op_idnames = {e["idname"] for e in build_index()}
     modifier_types = _enum_items("object.modifier_add", "type")
     mode_names = _enum_items("object.mode_set", "mode")
@@ -910,6 +933,64 @@ def _custom_reshape_as_circle(context):
     return {"FINISHED"}
 
 
+def _custom_reshape_as_sphere(context):
+    from mathutils import Vector
+
+    obj = context.object
+    if (not obj or obj.type != "MESH" or context.mode != "OBJECT"
+            or len(context.selected_objects) != 1 or not obj.select_get()):
+        raise ValueError("Select one mesh in Object Mode first.")
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    if not len(evaluated.data.vertices):
+        raise ValueError("This mesh has no shape to size the sphere from.")
+    corners = [Vector(co) for co in evaluated.bound_box]
+    center = sum(corners, Vector()) / len(corners)
+    axes = evaluated.matrix_world.to_3x3().col
+    scales = [axis.length for axis in axes]
+    radius = max((max(co[i] for co in corners) - min(co[i] for co in corners))
+                 * scales[i] for i in range(3)) / 2
+    if min(radius, *scales) <= 1e-8:
+        raise ValueError("The mesh needs nonzero size and scale to fit a sphere.")
+    if any(abs(axes[i].dot(axes[j])) > scales[i] * scales[j] * 1e-5
+           for i, j in ((0, 1), (0, 2), (1, 2))):
+        raise ValueError("The mesh has a sheared transform. A sphere can't be fitted while preserving that transform.")
+
+    group = bpy.data.node_groups.new("Buddy Sphere Shape", "GeometryNodeTree")
+    modifier = None
+    try:
+        for direction in ("INPUT", "OUTPUT"):
+            group.interface.new_socket(name="Geometry", in_out=direction,
+                                       socket_type="NodeSocketGeometry")
+        sphere = group.nodes.new("GeometryNodeMeshUVSphere")
+        sphere.location = (-560, 0)
+        sphere.inputs["Segments"].default_value = 64
+        sphere.inputs["Rings"].default_value = 32
+        sphere.inputs["Radius"].default_value = radius
+        transform = group.nodes.new("GeometryNodeTransform")
+        transform.location = (-340, 0)
+        transform.inputs["Translation"].default_value = center
+        transform.inputs["Scale"].default_value = tuple(1 / scale for scale in scales)
+        group.links.new(sphere.outputs["Mesh"], transform.inputs["Geometry"])
+        geometry = transform.outputs["Geometry"]
+        if obj.active_material is not None:
+            material = group.nodes.new("GeometryNodeSetMaterial")
+            material.location = (-120, 0)
+            material.inputs["Material"].default_value = obj.active_material
+            group.links.new(geometry, material.inputs["Geometry"])
+            geometry = material.outputs["Geometry"]
+        output = group.nodes.new("NodeGroupOutput")
+        output.location = (100, 0)
+        group.links.new(geometry, output.inputs["Geometry"])
+        modifier = obj.modifiers.new("Sphere Shape", "NODES")
+        modifier.node_group = group
+    except Exception:
+        if modifier is not None:
+            obj.modifiers.remove(modifier)
+        bpy.data.node_groups.remove(group)
+        raise
+    return {"FINISHED"}
+
+
 def _custom_delete_object(context):
     if context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
@@ -1081,6 +1162,7 @@ def _custom_apply_modifiers(context):
 _CUSTOM = {
     "duplicate": _custom_duplicate,
     "reshape_as_circle": _custom_reshape_as_circle,
+    "reshape_as_sphere": _custom_reshape_as_sphere,
     "delete_object": _custom_delete_object,
     "colour": _custom_colour,
     "apply_transforms": _custom_apply_transforms,
@@ -4235,6 +4317,8 @@ def _grade_saved_part1(context):
 @bpy.app.handlers.persistent
 def _buddy_grade_save(*_args):
     try:
+        if _own_project_active(bpy.context):
+            return
         _grade_saved_part1(bpy.context)
     except Exception:
         pass
@@ -4259,6 +4343,8 @@ def _buddy_mark_render(*args):
         scene = args[0] if args else None
         if not isinstance(scene, bpy.types.Scene):
             scene = bpy.context.scene
+        if scene is not None and getattr(scene, "buddy_own_project", False):
+            return
         if scene is not None:
             scene.buddy_render_done = True
     except Exception:
@@ -30459,6 +30545,974 @@ ANIM_OTHERLEAP_STEPS = [
      "check": _check_otherleap_finish},
 ]
 
+# -- first dedicated materials flow --------------------------------------
+
+def _material_subject(context, require_object_mode=True):
+    # Never silently grade another mesh when the learner has selected a
+    # camera, another object, or nothing. Object Mode has the actual saved
+    # polygon assignments; Edit Mode's live BMesh need not have flushed yet.
+    obj = context.object
+    if (obj is None or obj.type != "MESH"
+            or (require_object_mode and obj.mode != "OBJECT")
+            or not obj.select_get() or len(obj.data.polygons) < 2):
+        return None
+    return obj
+
+
+def _material_simple_surface(context, mat):
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
+        return None
+    # This lesson is deliberately about direct Principled surfaces, not
+    # evaluating arbitrary procedural graphs or mistaking unused nodes for
+    # the material that actually reaches the render output.
+    target = 'CYCLES' if context.scene.render.engine == 'CYCLES' else 'EEVEE'
+    outputs = [n for n in mat.node_tree.nodes
+               if n.type == 'OUTPUT_MATERIAL' and n.is_active_output
+               and n.target in {target, 'ALL'}]
+    specific = [n for n in outputs if n.target == target]
+    outputs = specific or outputs
+    if len(outputs) != 1:
+        return None
+    surface = outputs[0].inputs.get('Surface')
+    if surface is None or len(surface.links) != 1:
+        return None
+    link = surface.links[0]
+    node = link.from_node
+    if (not link.is_valid or link.is_muted or node.mute
+            or node.type != 'BSDF_PRINCIPLED'):
+        return None
+    sockets = [node.inputs.get(n) for n in ('Base Color', 'Roughness', 'Metallic')]
+    if any(v is None or v.is_linked for v in sockets):
+        return None
+    color = tuple(sockets[0].default_value[:3])
+    rough = float(sockets[1].default_value)
+    metal = float(sockets[2].default_value)
+    if (not all(math.isfinite(v) for v in (*color, rough, metal))
+            or not 0 <= rough <= 1 or not 0 <= metal <= 0.05):
+        return None
+    return color, rough, node
+
+
+def _material_pairs(context):
+    obj = _material_subject(context)
+    if obj is None:
+        return []
+    used = set()
+    # Stop once every slot has a nondegenerate assigned face. The normal
+    # two-slot exercise need not scan an entire large mesh on every check.
+    if len(obj.material_slots) < 2:
+        return []
+    for poly in obj.data.polygons:
+        if poly.area > 0 and 0 <= poly.material_index < len(obj.material_slots):
+            used.add(poly.material_index)
+            if len(used) == len(obj.material_slots):
+                break
+    slots = []
+    for index in sorted(used):
+        if not 0 <= index < len(obj.material_slots):
+            continue
+        mat = obj.material_slots[index].material
+        surface = _material_simple_surface(context, mat)
+        if surface is not None:
+            slots.append((index, mat, *surface))
+    return [(a, b) for i, a in enumerate(slots) for b in slots[i+1:]
+            if a[1] != b[1] and max(abs(x-y) for x,y in zip(a[2], b[2])) >= .20]
+
+
+def _check_material_subject(context):
+    # Keep the prerequisite true while editing assignments; otherwise the
+    # conducting UI jumps from Buddy Look back to the first workspace.
+    return _material_subject(context, require_object_mode=False) is not None
+
+
+def _check_material_colors(context):
+    return bool(_material_pairs(context))
+
+
+def _check_material_roughness(context):
+    return any(min(a[3], b[3]) <= .25 and max(a[3], b[3]) >= .70
+               for a, b in _material_pairs(context))
+
+
+def _material_reference_subject(context):
+    if _material_subject(context) is None:
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.mesh.primitive_cube_add()
+
+
+def _material_reference_colors(context):
+    if _check_material_colors(context):
+        return
+    _material_reference_subject(context)
+    obj = _material_subject(context)
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
+    for poly, name, color in ((obj.data.polygons[0], 'Buddy Clay Surface', (.45,.12,.05,1)),
+                              (obj.data.polygons[1], 'Buddy Glazed Surface', (.04,.35,.60,1))):
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        node = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+        node.inputs['Base Color'].default_value = color
+        node.inputs['Roughness'].default_value = .45
+        obj.data.materials.append(mat)
+        poly.material_index = len(obj.material_slots)-1
+
+
+def _material_reference_roughness(context):
+    if _check_material_roughness(context):
+        return
+    _material_reference_colors(context)
+    obj = _material_subject(context)
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
+    pair = _material_pairs(context)[0]
+    for entry, roughness in zip(pair, (.80, .20)):
+        # Reference builder only: copy each material, never rewrite a shared
+        # material datablock. Other faces and slots are left as they were.
+        mat = entry[1].copy()
+        node = _material_simple_surface(context, mat)[2]
+        node.inputs['Roughness'].default_value = roughness
+        obj.material_slots[entry[0]].material = mat
+
+
+MATERIAL_SURFACE_STEPS = [
+    {"title": "Pick a shape to paint", "skill": "Materials belong to faces",
+     "how": "One shape can have different surfaces on different faces.",
+     "teach": ["1. Add a box, or click a shape with at least two faces.",
+               "2. In the top-left mode menu choose Object Mode. Keep that shape picked."],
+     "missing": "Pick a mesh with at least two faces.",
+     "tools": ["add_cube"], "run": _material_reference_subject,
+     "check": _check_material_subject},
+    {"title": "Give two faces different colours", "skill": "Material slots and assignment",
+     "how": "A slot is a surface recipe. Assign it to faces; adding a slot alone changes nothing.",
+     "teach": ["1. In Material Properties (red ball on the right), add a material with New; set Base Color under Surface.",
+               "2. Add a second slot with +, click New, and choose a different colour. Leave Metallic at zero on both.",
+               "3. Press Tab, choose face selection (3 in Edit Mode), pick a face, click the second material slot and Assign. Pick another face, choose the first slot and Assign.",
+               "4. Press Tab to return to Object Mode. Use Material Preview (the third shading ball above the 3D window) to see them."],
+     "missing": "Two truly different colours must reach Material Output and be assigned to two faces of the picked shape. Use direct Principled surfaces with Metallic near zero; return to Object Mode.",
+     "tools": ["start_shaping"], "run": _material_reference_colors,
+     "check": _check_material_colors},
+    {"title": "Make one matte and the other shiny", "skill": "Roughness controls the spread of reflections",
+     "how": "Low roughness gives a tight reflection; high roughness spreads it. This is not the same as making metal.",
+     "teach": ["1. Pick the first assigned material slot, and change Roughness in Surface to 0.8.",
+               "2. Pick the other assigned slot and change Roughness to 0.2.",
+               "3. Turn the view around in Material Preview. Look for a broad dull highlight on one face and a sharper reflection on the other. You judge their appearance; Buddy only checks the actual surface settings and assignments."],
+     "missing": "The same contrasting assigned colours need one Roughness at 0.70 or higher and the other at 0.25 or lower; no linked colours or roughness for this first exercise.",
+     "tools": [], "run": _material_reference_roughness,
+     "check": _check_material_roughness},
+]
+
+
+# -- first dedicated lighting flow -------------------------------------
+
+def _lighting_renderable(context, obj):
+    if obj.hide_render or not obj.visible_get(view_layer=context.view_layer):
+        return False
+    # Collection visibility is inherited. A lamp linked only through a
+    # render-hidden/excluded branch cannot count; a second enabled branch can.
+    stack = [context.view_layer.layer_collection]
+    while stack:
+        layer = stack.pop()
+        if layer.exclude or layer.collection.hide_render:
+            continue
+        if layer.collection.objects.get(obj.name) == obj:
+            return True
+        stack.extend(layer.children)
+    return False
+
+
+def _lighting_subject(context):
+    from mathutils import Vector
+    from bpy_extras.object_utils import world_to_camera_view
+    scene = context.scene
+    meshes = [o for o in scene.objects if o.type == 'MESH' and _lighting_renderable(context,o) and len(o.data.polygons)]
+    camera = scene.camera
+    # One practice subject avoids guessing which model to light while the
+    # learner has a light selected. Neither a lamp nor a camera is a subject.
+    if len(meshes) != 1 or camera is None or camera.type != 'CAMERA' or camera.hide_render:
+        return None
+    obj = meshes[0]
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    center = sum(corners, Vector()) / len(corners)
+    radius = max((c-center).length for c in corners)
+    if radius <= 1e-5 or camera.data.type not in {'PERSP','ORTHO'}:
+        return None
+    views = [world_to_camera_view(scene, camera, c) for c in corners]
+    near,far=float(camera.data.clip_start),float(camera.data.clip_end)
+    if (not math.isfinite(near) or not math.isfinite(far) or not 0<near<far
+            or any(not near<=v.z<=far or not .02<=v.x<=.98 or not .02<=v.y<=.98 for v in views)):
+        return None
+    # Camera-right and camera-forward in world space define the two sides.
+    right = camera.matrix_world.to_quaternion() @ Vector((1,0,0))
+    front = camera.matrix_world.translation-center
+    if front.length <= 1e-5:
+        return None
+    front.normalize()
+    # Keep the side vector perpendicular to the actual subject-to-camera
+    # axis even when the camera is deliberately composed off center.
+    right -= front * right.dot(front)
+    if right.length <= 1e-5:
+        return None
+    right.normalize()
+    return obj, center, radius, front, right
+
+
+def _lighting_plain_power(light):
+    # Blender 5.3's actual ordinary area light is node-backed even when
+    # use_nodes is set False. The old 4.x checkbox is not a usable gate on
+    # this version. Accept only the native neutral emission-to-active-output
+    # graph; custom shader inputs do not prove a simple watt/distance rule.
+    if bpy.app.version < (5, 3, 0):
+        return not light.use_nodes
+    tree = light.node_tree
+    if tree is None or len(tree.nodes) != 2 or len(tree.links) != 1:
+        return False
+    emissions = [n for n in tree.nodes if n.bl_idname == "ShaderNodeEmission"]
+    outputs = [n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputLight"]
+    if len(emissions) != 1 or len(outputs) != 1:
+        return False
+    emission, output = emissions[0], outputs[0]
+    if emission.mute or output.mute or not output.is_active_output or output.target != "ALL":
+        return False
+    color = emission.inputs.get("Color")
+    strength = emission.inputs.get("Strength")
+    weight = emission.inputs.get("Weight")
+    if color is None or strength is None or any(socket.is_linked for socket in emission.inputs):
+        return False
+    if tuple(color.default_value) != (1.0, 1.0, 1.0, 1.0) or strength.default_value != 1.0:
+        return False
+    if weight is not None and weight.default_value != 0.0:
+        return False
+    link = tree.links[0]
+    return bool(link.is_valid and not getattr(link, "is_muted", False)
+                and link.from_node == emission and link.to_node == output
+                and link.from_socket.identifier == "Emission"
+                and link.to_socket.identifier == "Surface")
+
+
+def _lighting_areas(context):
+    from mathutils import Vector
+    subject = _lighting_subject(context)
+    if subject is None:
+        return []
+    _obj, center, radius, front, right = subject
+    lights = []
+    for lamp in context.scene.objects:
+        if (lamp.type != 'LIGHT' or lamp.data.type != 'AREA' or not _lighting_renderable(context,lamp)):
+            continue
+        light=lamp.data
+        color=tuple(light.color)
+        if (not _lighting_plain_power(light) or not math.isfinite(light.energy) or light.energy <= 0
+                or not all(math.isfinite(c) and c>=0 for c in color) or not any(c>0 for c in color)):
+            continue
+        # Positive emitter dimensions, including rectangular/elliptic second axis.
+        size = min(light.size, light.size_y) if light.shape in {'RECTANGLE','ELLIPSE'} else light.size
+        if not math.isfinite(size) or size <= 0 or min(abs(v) for v in lamp.matrix_world.to_scale()) <= 0:
+            continue
+        delta=lamp.matrix_world.translation-center
+        distance=delta.length
+        if distance <= radius:
+            continue
+        direction=delta/distance
+        aim=lamp.matrix_world.to_quaternion() @ Vector((0,0,-1))
+        side=direction.dot(right)
+        # A front-side light must be off-axis and point its emitting front
+        # toward the subject. An arbitrary light count cannot pass.
+        if direction.dot(front)<.10 or abs(side)<.20 or aim.dot(-direction)<math.cos(math.radians(25)):
+            continue
+        # A settings comparison only: approximate power/distance squared,
+        # not a claimed measurement of illumination, shadows or rendered pixels.
+        power_proxy=light.energy/(distance*distance)
+        if math.isfinite(power_proxy) and power_proxy>0:
+            lights.append((lamp,side,power_proxy))
+    return lights
+
+
+def _check_light_frame(context):
+    return _lighting_subject(context) is not None
+
+
+def _check_light_key(context):
+    return bool(_lighting_areas(context))
+
+
+def _check_light_fill(context):
+    lights=_lighting_areas(context)
+    return any(a[1]*b[1]<0 and .15<=min(a[2],b[2])/max(a[2],b[2])<=.65
+               for i,a in enumerate(lights) for b in lights[i+1:])
+
+
+def _lighting_reference_frame(context):
+    from mathutils import Vector
+    if _check_light_frame(context):
+        return
+    # Test fixture only; do not delete or alter an existing multi-model scene.
+    scene=context.scene
+    meshes=[o for o in scene.objects if o.type=='MESH' and _lighting_renderable(context,o) and len(o.data.polygons)]
+    if len(meshes)>1:
+        return
+    if not meshes:
+        bpy.ops.mesh.primitive_cube_add()
+        meshes=[context.object]
+    obj=meshes[0];corners=[obj.matrix_world@Vector(c) for c in obj.bound_box]
+    center=sum(corners,Vector())/len(corners);radius=max((c-center).length for c in corners)
+    if radius<=1e-5:
+        return
+    if scene.camera is None:
+        bpy.ops.object.camera_add();scene.camera=context.object
+    cam=scene.camera
+    cam.data.type='PERSP';cam.data.lens=35
+    cam.location=center+Vector((1,-1,.7)).normalized()*radius*4
+    cam.rotation_euler=(center-cam.location).to_track_quat('-Z','Y').to_euler()
+    context.view_layer.update()
+
+
+def _lighting_reference_area(context, side, power_proxy):
+    subject=_lighting_subject(context)
+    if subject is None:
+        return
+    _obj,center,radius,front,right=subject
+    loc=center+(front+right*side).normalized()*radius*3
+    bpy.ops.buddy.action(action_id='add_area_light')
+    lamp=context.object
+    if lamp is None or lamp.type!='LIGHT' or lamp.data.type!='AREA':
+        return
+    lamp.location=loc
+    lamp.rotation_euler=(center-loc).to_track_quat('-Z','Y').to_euler()
+    lamp.data.size=radius
+    lamp.data.energy=power_proxy*(loc-center).length_squared
+    context.view_layer.update()
+
+
+def _lighting_reference_key(context):
+    if not _check_light_key(context):
+        _lighting_reference_frame(context)
+        _lighting_reference_area(context,-1,50)
+
+
+def _lighting_reference_fill(context):
+    if _check_light_fill(context):
+        return
+    _lighting_reference_key(context)
+    areas=_lighting_areas(context)
+    if areas:
+        key=max(areas,key=lambda a:a[2])
+        _lighting_reference_area(context,-1 if key[1]>0 else 1,key[2]*.35)
+
+
+LIGHTING_KEY_FILL_STEPS = [
+    {"title": "Frame one practice shape", "skill": "Light a subject, not an empty space",
+     "how": "Use a separate practice scene with one shape and a camera so you can compare the two lights without guessing what they affect.",
+     "teach": ["1. Start with the default box, or add one in an empty practice scene. Keep only one visible mesh for this exercise.",
+               "2. Add a camera if there is none. Turn your view to frame the whole shape, then use Move the camera to what I'm looking at.",
+               "3. Look through the camera; keep the whole shape inside it with a little space around the edges."],
+     "missing": "One visible mesh and a camera framing its whole bounding box inside the camera clipping range are needed. Lights can be selected; the subject stays the one mesh.",
+     "tools": ["add_cube","add_camera","camera_here","look_camera"],
+     "run": _lighting_reference_frame,"check": _check_light_frame},
+    {"title": "Aim a softbox from one side", "skill": "Key light is the main direction",
+     "how": "A broad area light has a front. Place it to one side in front of the subject and rotate it so it shines toward the subject.",
+     "teach": ["1. Add a softbox light. Press G to move it off to the left or right of the camera's view, in front of the shape and outside its edges.",
+               "2. Press R to rotate it. Look around in 3D: its emitting front (local -Z direction) must face the subject, not the camera.",
+               "3. In Light Properties (green bulb), set Power above zero and adjust Size. In Rendered shading look at the shadows. Existing lights can affect them; you judge their appearance."],
+     "missing": "An enabled, non-black area light with positive size and power must sit off to one front side and point toward the shape. A point lamp, hidden light or light aimed away does not count.",
+     "tools": ["add_area_light","tool_move","tool_turn"],
+     "run": _lighting_reference_key,"check": _check_light_key},
+    {"title": "Add a weaker light on the other side", "skill": "Fill softens the dark side without replacing the key",
+     "how": "Bring a second area light from the other side. Make its power lower relative to its distance; it should help the shadows without making the two directions equally strong.",
+     "teach": ["1. Add another softbox on the opposite front side, roughly the same distance away. Aim its front at the shape.",
+               "2. In Light Properties, start the new light at about one third of the first light's Power. If you move it closer or farther, adjust power again.",
+               "3. Compare in Rendered shading by changing the fill power. You decide the look; Buddy checks actual opposed, aimed lights and a weaker power/distance-squared setting, not measured lighting or artistic quality."],
+     "missing": "Two distinct emitting area lights must aim at the shape from opposite front sides. The weaker power divided by distance squared must be 15–65% of the stronger; equal lights, wrong aim or lights on one side do not count.",
+     "tools": ["add_area_light","look_camera"],
+     "run": _lighting_reference_fill,"check": _check_light_fill},
+]
+
+
+# -- first dedicated UV layout craft -----------------------------------
+
+def _uv_sheet(context):
+    import bmesh
+    obj=context.object
+    if obj is None or obj.type!='MESH' or not obj.select_get() or obj.mode not in {'OBJECT','EDIT'}:
+        return None
+    # Use live BMesh in Edit Mode; the learner can mark seams and unwrap
+    # without a workspace jump or an unflushed Mesh-data false verdict.
+    owned=obj.mode!='EDIT'
+    # Do not copy or enumerate an arbitrary production mesh on every panel
+    # refresh; this beginner exercise has a deliberately exact small grid.
+    if owned and (len(obj.data.vertices),len(obj.data.edges),len(obj.data.polygons))!=(9,12,4):return None
+    bm=bmesh.new() if owned else bmesh.from_edit_mesh(obj.data)
+    try:
+        if owned:bm.from_mesh(obj.data)
+        if (len(bm.verts),len(bm.edges),len(bm.faces))!=(9,12,4):return None
+        verts=list(bm.verts);faces=list(bm.faces);edges=list(bm.edges)
+        if any(len(f.verts)!=4 for f in faces):return None
+        vi={v:i for i,v in enumerate(verts)};fi={f:i for i,f in enumerate(faces)}
+        # A single planar 2-by-2 practice grid. Reject loose/duplicate,
+        # collapsed or disconnected geometry instead of treating a face count as a sheet.
+        scale=max((a.co-b.co).length for a in verts for b in verts)
+        if not math.isfinite(scale) or scale<=1e-6 or any((a.co-b.co).length<=scale*1e-5 for i,a in enumerate(verts) for b in verts[i+1:]):
+            return None
+        q=[v.co for v in faces[0].verts]; normal=(q[1]-q[0]).cross(q[2]-q[0])
+        if normal.length<=scale*scale*1e-6:return None
+        normal.normalize()
+        if any(not math.isfinite((v.co-q[0]).dot(normal)) or abs((v.co-q[0]).dot(normal))>scale*1e-4 for v in verts):return None
+        basis=(q[1]-q[0]).normalized();across=normal.cross(basis)
+        flat=[]
+        for f in faces:
+            points=[v.co for v in f.verts]
+            turns=[(points[(i+1)%4]-points[i]).cross(points[(i+2)%4]-points[(i+1)%4]).dot(normal) for i in range(4)]
+            if not all(t>scale*scale*1e-6 for t in turns):return None
+            flat.append([((v-q[0]).dot(basis)/scale,(v-q[0]).dot(across)/scale) for v in points])
+        # A planar fold or self-overlap is not a flat sheet, even if its face
+        # counts and edge incidence happen to match the practice topology.
+        if any(_uv_overlap_area(a,b)>1e-7 for i,a in enumerate(flat) for b in flat[i+1:]):return None
+        es=[]
+        for e in edges:
+            fs=tuple(fi[f] for f in e.link_faces)
+            if len(fs) not in (1,2):return None
+            es.append((tuple(vi[v] for v in e.verts),fs,bool(e.seam)))
+        inside=[e for e in es if len(e[1])==2]
+        if len(inside)!=4:return None
+        common=set.intersection(*(set(e[0]) for e in inside))
+        if len(common)!=1:return None
+        ci=next(iter(common));directions=[(verts[next(v for v in e[0] if v!=ci)].co-verts[ci].co).normalized() for e in inside]
+        if any(sum(a.dot(b)<-.999 for j,b in enumerate(directions) if i!=j)!=1 for i,a in enumerate(directions)):return None
+        if any(sum(i in e[1] for e in inside)!=2 for i in range(4)):return None
+        # The four interior edges must join four distinct neighbouring face pairs.
+        if len({tuple(sorted(e[1])) for e in inside})!=4:return None
+        uv=bm.loops.layers.uv.active
+        data=[[(vi[l.vert],tuple(l[uv].uv)) for l in f.loops] for f in faces] if uv else None
+        return es,data
+    finally:
+        if owned:bm.free()
+
+
+def _uv_sheet_split(sheet):
+    if sheet is None:return False
+    edges,_=sheet
+    seams=[e for e in edges if e[2]]
+    if len(seams)!=2 or any(len(e[1])!=2 for e in seams):return False
+    links=[set() for _ in range(4)]
+    for _,fs,seam in edges:
+        if len(fs)==2 and not seam:
+            a,b=fs;links[a].add(b);links[b].add(a)
+    # A straight middle cut on the 2-by-2 grid makes two groups of two.
+    # Two neighbouring cuts isolate one face and do not pass.
+    return all(len(neighbors)==1 for neighbors in links)
+
+
+def _uv_cross(a,b,c):
+    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+
+
+def _uv_signed_area(poly):
+    return .5*sum(a[0]*b[1]-a[1]*b[0] for a,b in zip(poly,poly[1:]+poly[:1]))
+
+
+def _uv_overlap_area(a,b):
+    # Sutherland-Hodgman for four convex UV corners. Touching edges have
+    # zero area; overlapping interiors fail. Use both faces' actual loops.
+    out=list(a);clip=b if _uv_signed_area(b)>0 else list(reversed(b))
+    for c,d in zip(clip,clip[1:]+clip[:1]):
+        incoming=out;out=[]
+        if not incoming:return 0.0
+        previous=incoming[-1];pd=_uv_cross(c,d,previous)
+        for point in incoming:
+            qd=_uv_cross(c,d,point)
+            if (pd>=-1e-9)!=(qd>=-1e-9):
+                den=pd-qd
+                if abs(den)>1e-15:
+                    t=max(0.,min(1.,pd/den))
+                    out.append((previous[0]+t*(point[0]-previous[0]),previous[1]+t*(point[1]-previous[1])))
+            if qd>=-1e-9:out.append(point)
+            previous=point;pd=qd
+    return abs(_uv_signed_area(out)) if len(out)>=3 else 0.0
+
+
+def _check_uv_sheet(context):
+    return _uv_sheet(context) is not None
+
+
+def _check_uv_seams(context):
+    return _uv_sheet_split(_uv_sheet(context))
+
+
+def _check_uv_layout(context):
+    sheet=_uv_sheet(context)
+    if not _uv_sheet_split(sheet):return False
+    edges,data=sheet
+    if data is None:return False
+    polys=[];maps=[]
+    for face in data:
+        points=[uv for _,uv in face]
+        if any(not math.isfinite(x) or not -1e-5<=x<=1.00001 for uv in points for x in uv):return False
+        turns=[_uv_cross(points[i],points[(i+1)%4],points[(i+2)%4]) for i in range(4)]
+        if not (all(x>1e-6 for x in turns) or all(x< -1e-6 for x in turns)):return False
+        if abs(_uv_signed_area(points))<1e-4:return False
+        polys.append(points);maps.append(dict(face))
+    for vertices,fs,seam in edges:
+        if len(fs)!=2:continue
+        a,b=fs
+        distances=[math.hypot(maps[a][v][0]-maps[b][v][0],maps[a][v][1]-maps[b][v][1]) for v in vertices]
+        if seam:
+            if not all(v>1e-4 for v in distances):return False
+        elif not all(v<=1e-5 for v in distances):return False
+    return all(_uv_overlap_area(a,b)<=1e-7 for i,a in enumerate(polys) for b in polys[i+1:])
+
+
+def _uv_reference_sheet(context):
+    if _check_uv_sheet(context):return
+    if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.buddy.action(action_id='add_sheet')
+    bpy.ops.object.mode_set(mode='EDIT');bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.subdivide(number_cuts=1)
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _uv_reference_seams(context):
+    if _check_uv_seams(context):return
+    _uv_reference_sheet(context)
+    import bmesh
+    obj=context.object
+    if obj.mode!='EDIT':bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_mode(type='EDGE');bpy.ops.mesh.select_all(action='DESELECT')
+    bm=bmesh.from_edit_mesh(obj.data)
+    for e in bm.edges:e.seam=False
+    interior=[e for e in bm.edges if len(e.link_faces)==2]
+    common=set.intersection(*(set(e.verts) for e in interior));center=next(iter(common))
+    a=interior[0];direction=(a.other_vert(center).co-center.co).normalized()
+    b=min(interior[1:],key=lambda e:direction.dot((e.other_vert(center).co-center.co).normalized()))
+    a.select_set(True);b.select_set(True);bmesh.update_edit_mesh(obj.data)
+    bpy.ops.buddy.action(action_id='uv_mark_seam')
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _uv_reference_layout(context):
+    if _check_uv_layout(context):return
+    _uv_reference_seams(context)
+    if context.mode!='EDIT_MESH':bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.buddy.action(action_id='uv_unwrap_skin')
+    # Unwrap already packs with margin. The native UV Editor menu can
+    # repack islands after the learner moves one; it needs UV Editor context.
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+UV_SHEET_STEPS = [
+    {"title":"Make a sheet with four faces","skill":"UVs are a map of the mesh surface",
+     "how":"A UV map decides where a flat picture sits on each part of a 3D shape. This practice sheet makes the cut and the islands easy to see.",
+     "teach":["1. Add a flat sheet in a separate practice scene. Keep that sheet picked.",
+              "2. Press Tab to enter Edit Mode, then A to pick the whole sheet. Press Split faces into smaller faces once (Subdivide). You should see four squares in a 2-by-2 grid."],
+     "missing":"Pick one flat, connected 2-by-2 sheet of four-sided faces. A cube, loose pieces or a different number of faces will not pass this exercise.",
+     "tools":["add_sheet","start_shaping","split_faces"],"run":_uv_reference_sheet,"check":_check_uv_sheet},
+    {"title":"Mark a straight cut through the middle","skill":"A seam splits the texture, not the actual mesh",
+     "how":"The two edges in one straight line through the middle tell Blender where to open the texture skin. The shape stays connected.",
+     "teach":["1. In Edit Mode press 2 for edge selection. Press Alt+A to clear the selection. Look down at the sheet (Numpad 7).",
+              "2. Pick one of the two middle edges forming a straight line through the centre. Hold Shift and pick the other edge of that same line, not a corner edge.",
+              "3. Press Mark where the texture skin opens (Mark Seam, also Ctrl+E). The two picked edges become red; they still connect the four squares."],
+     "missing":"Exactly the two interior edges that separate the four squares into two connected groups of two must be marked as seams. A corner turn, outside edge, all edges or only one edge is not this exercise.",
+     "tools":["uv_mark_seam"],"run":_uv_reference_seams,"check":_check_uv_seams},
+    {"title":"Unwrap the two islands into the picture","skill":"UV islands stay connected within each cut and must not overlap",
+     "how":"Each half of the sheet now gets its own picture space. Blender's Unwrap follows the seams; Pack Islands fits the pieces inside the image square.",
+     "teach":["1. Stay in Edit Mode. Press A over the 3D view to pick all four faces. Press Flatten the texture skin (Unwrap, also U then Unwrap).",
+              "2. In Buddy Look use the bottom editor's type picker to choose UV Editor if needed. With the four faces picked, you should see two separate two-square islands.",
+              "3. If they are out of the image square, pick the islands in the UV Editor and use UV > Pack Islands. No island should overlap the other. Buddy checks real UV corners, continuity and overlap; you decide whether the layout suits your texture."],
+     "missing":"The active UV map needs two non-overlapping, non-collapsed islands inside the image square: same UV edge on each half, different UV edges across both seams. Old UVs that still join the sheet do not count.",
+     "tools":["uv_unwrap_skin"],"run":_uv_reference_layout,"check":_check_uv_layout},
+]
+
+
+# -- first dedicated skinning / rigging craft --------------------------
+
+def _skin_mesh(context):
+    import bmesh
+    meshes=[o for o in context.scene.objects if o.type=='MESH' and not o.hide_render and o.visible_get(view_layer=context.view_layer)]
+    if len(meshes)!=1:return None
+    obj=meshes[0]
+    if obj.mode=='EDIT':
+        bm=bmesh.from_edit_mesh(obj.data);owned=False
+    elif obj.mode=='OBJECT' and (len(obj.data.vertices),len(obj.data.edges),len(obj.data.polygons))==(26,48,24):
+        bm=bmesh.new();bm.from_mesh(obj.data);owned=True
+    else:return None
+    try:
+        if (len(bm.verts),len(bm.edges),len(bm.faces))!=(26,48,24) or any(len(f.verts)!=4 for f in bm.faces) or any(len(e.link_faces)!=2 for e in bm.edges):return None
+        # Exact small connected practice bar. No copied large mesh, no
+        # collection of disconnected rigid pieces that could fake skinning.
+        seen=set();todo=[next(iter(bm.verts))]
+        while todo:
+            v=todo.pop()
+            if v in seen:continue
+            seen.add(v);todo.extend(e.other_vert(v) for e in v.link_edges if e.other_vert(v) not in seen)
+        if len(seen)!=26 or any(f.calc_area()<=1e-8 for f in bm.faces):return None
+        points=[obj.matrix_world@v.co for v in bm.verts]
+        if any(not math.isfinite(x) for v in points for x in v):return None
+        low=tuple(min(v[i] for v in points) for i in range(3));high=tuple(max(v[i] for v in points) for i in range(3));span=high[2]-low[2]
+        if span<=1e-5 or max(high[0]-low[0],high[1]-low[1])>span*.7:return None
+        return obj,low,high,span
+    finally:
+        if owned:bm.free()
+
+
+def _skin_chain(context):
+    body=_skin_mesh(context)
+    if body is None:return None
+    obj,low,high,span=body
+    arms=[o for o in context.scene.objects if o.type=='ARMATURE' and o.visible_get(view_layer=context.view_layer)]
+    if len(arms)!=1:return None
+    arm=arms[0]
+    if arm.mode=='EDIT' or len(arm.data.bones)!=2 or arm.hide_render:return None
+    roots=[b for b in arm.data.bones if b.parent is None];children=[b for b in arm.data.bones if b.parent is not None]
+    if len(roots)!=1 or len(children)!=1:return None
+    lower,upper=roots[0],children[0]
+    if upper.parent!=lower or not upper.use_connect or not lower.use_deform or not upper.use_deform:return None
+    h=arm.matrix_world@lower.head_local;j=arm.matrix_world@lower.tail_local;k=arm.matrix_world@upper.head_local;t=arm.matrix_world@upper.tail_local
+    if any(not math.isfinite(x) for v in (h,j,k,t) for x in v):return None
+    if (j-k).length>span*.001 or not h.z<j.z<t.z:return None
+    mid=(low[2]+high[2])*.5
+    if abs(h.z-low[2])>span*.16 or abs(j.z-mid)>span*.10 or abs(t.z-high[2])>span*.16:return None
+    for v in (h,j,t):
+        if any(abs(v[i]-(low[i]+high[i])*.5)>max(span*.03,(high[i]-low[i])*.25) for i in (0,1)):return None
+    return obj,arm,lower,upper,j.z,span
+
+
+def _skin_weights(context):
+    chain=_skin_chain(context)
+    if chain is None:return None
+    obj,arm,lower,upper,joint,span=chain
+    if obj.mode!='OBJECT' or obj.data.shape_keys is not None:return None
+    # A shape key can move evaluated vertices independently of the armature;
+    # this first skinning exercise proves deformation via the one modifier.
+    mods=[m for m in obj.modifiers if m.show_viewport or m.show_render]
+    if len(mods)!=1:return None
+    mod=mods[0]
+    if (mod.type!='ARMATURE' or mod.object!=arm or not mod.show_viewport or not mod.show_render
+            or not mod.use_vertex_groups or mod.use_bone_envelopes or mod.vertex_group):return None
+    lg=obj.vertex_groups.get(lower.name);ug=obj.vertex_groups.get(upper.name)
+    if lg is None or ug is None:return None
+    parts={'lower':[],'middle':[],'upper':[]}
+    for v in obj.data.vertices:
+        weights={g.group:g.weight for g in v.groups};a=weights.get(lg.index,0.);b=weights.get(ug.index,0.)
+        if not all(math.isfinite(x) and 0<=x<=1 for x in (a,b)) or not .98<=a+b<=1.02:return None
+        z=(obj.matrix_world@v.co).z
+        if z<joint-span*.10:
+            if a<.8 or b>.2:return None
+            parts['lower'].append(v.index)
+        elif z>joint+span*.10:
+            if b<.8 or a>.2:return None
+            parts['upper'].append(v.index)
+        else:
+            if not .2<=a<=.8 or not .2<=b<=.8:return None
+            parts['middle'].append(v.index)
+    if not all(parts.values()):return None
+    return chain,parts
+
+
+def _check_skin_mesh(context):return _skin_mesh(context) is not None
+
+def _check_skin_chain(context):return _skin_chain(context) is not None
+
+def _check_skin_weights(context):return _skin_weights(context) is not None
+
+
+def _check_skin_deform(context):
+    state=_skin_weights(context)
+    if state is None:return False
+    (obj,arm,lower,upper,joint,span),parts=state
+    # The lesson asks for a bend across the bar, not merely any pose
+    # quaternion rotation. Compare the real evaluated upper bone's
+    # longitudinal axis to its rest axis in the same armature world space.
+    # Axial twist and length scaling alone cannot satisfy this existing band.
+    depsgraph=context.evaluated_depsgraph_get()
+    evaluated_arm=arm.evaluated_get(depsgraph);pose=evaluated_arm.pose.bones.get(upper.name)
+    if pose is None:return False
+    world=evaluated_arm.matrix_world.to_3x3()
+    rest_axis=world@(upper.tail_local-upper.head_local)
+    posed_axis=world@(pose.tail-pose.head)
+    if (not all(math.isfinite(v) for axis in (rest_axis,posed_axis) for v in axis)
+            or rest_axis.length_squared<=0 or posed_axis.length_squared<=0):return False
+    angle=rest_axis.angle(posed_axis)
+    if not math.isfinite(angle) or not .25<=angle<=1.3:return False
+    evaluated=obj.evaluated_get(depsgraph);mesh=evaluated.to_mesh()
+    if mesh is None:return False
+    try:
+        if len(mesh.vertices)!=len(obj.data.vertices):return False
+        movement=[((evaluated.matrix_world@mesh.vertices[i].co)-(obj.matrix_world@v.co)).length for i,v in enumerate(obj.data.vertices)]
+        if any(not math.isfinite(x) for x in movement):return False
+        return (max(movement[i] for i in parts['lower'])<=span*.04
+                and min(movement[i] for i in parts['upper'])>=span*.06
+                and max(movement[i] for i in parts['middle'])>=span*.005)
+    finally:evaluated.to_mesh_clear()
+
+
+def _skin_reference_mesh(context):
+    if _check_skin_mesh(context):return
+    if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+    meshes=[o for o in context.scene.objects if o.type=='MESH']
+    if not meshes:bpy.ops.buddy.action(action_id='add_cube');meshes=[context.object]
+    if len(meshes)!=1 or len(meshes[0].data.vertices)!=8:return
+    obj=meshes[0];bpy.ops.object.select_all(action='DESELECT');obj.select_set(True);context.view_layer.objects.active=obj
+    bpy.ops.object.mode_set(mode='EDIT');bpy.ops.mesh.select_all(action='SELECT');bpy.ops.transform.resize(value=(.35,.35,1));bpy.ops.mesh.subdivide(number_cuts=1);bpy.ops.object.mode_set(mode='OBJECT')
+    context.view_layer.update()
+
+
+def _skin_reference_chain(context):
+    if _check_skin_chain(context):return
+    _skin_reference_mesh(context);body=_skin_mesh(context)
+    if body is None or any(o.type=='ARMATURE' for o in context.scene.objects):return
+    obj,low,high,span=body;mid=(low[2]+high[2])*.5;x=(low[0]+high[0])*.5;y=(low[1]+high[1])*.5
+    bpy.ops.buddy.action(action_id='add_skeleton');arm=context.object;arm.location=(0,0,0)
+    bpy.ops.object.mode_set(mode='EDIT');lower=arm.data.edit_bones[0];lower.name='Lower';lower.head=(x,y,low[2]);lower.tail=(x,y,mid)
+    upper=arm.data.edit_bones.new('Upper');upper.head=lower.tail;upper.tail=(x,y,high[2]);upper.parent=lower;upper.use_connect=True
+    bpy.ops.object.mode_set(mode='OBJECT');context.view_layer.update()
+
+
+def _skin_reference_weights(context):
+    if _check_skin_weights(context):return
+    _skin_reference_chain(context);chain=_skin_chain(context)
+    if chain is None:return
+    obj,arm,lower,upper,joint,span=chain
+    if obj.mode!='OBJECT' or obj.modifiers or obj.vertex_groups:return
+    bpy.ops.object.select_all(action='DESELECT');obj.select_set(True);arm.select_set(True);context.view_layer.objects.active=arm
+    bpy.ops.object.parent_set(type='ARMATURE_NAME')
+    lg=obj.vertex_groups.get(lower.name);ug=obj.vertex_groups.get(upper.name)
+    if lg is None or ug is None:return
+    for v in obj.data.vertices:
+        z=(obj.matrix_world@v.co).z
+        a=1. if z<joint-span*.10 else 0. if z>joint+span*.10 else .5
+        if a:lg.add([v.index],a,'REPLACE')
+        if a<1:ug.add([v.index],1-a,'REPLACE')
+    context.view_layer.update()
+
+
+def _skin_reference_deform(context):
+    if _check_skin_deform(context):return
+    _skin_reference_weights(context);state=_skin_weights(context)
+    if state is None:return
+    (_obj,arm,lower,upper,_joint,_span),_=state
+    if context.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.select_all(action='DESELECT');arm.select_set(True);context.view_layer.objects.active=arm
+    bpy.ops.object.mode_set(mode='POSE');pose=arm.pose.bones[upper.name];pose.rotation_mode='XYZ';pose.rotation_euler=(0,0.0,.6);context.view_layer.update()
+
+
+SKINNING_STEPS = [
+    {"title":"Make one flexible practice bar","skill":"A skin is one connected mesh, not separate rigid pieces",
+     "how":"Start with the default cube in a separate practice scene. Narrow it and add one subdivision so it has a middle ring of vertices that can bend.",
+     "teach":["1. Pick the default box (or add one); keep only this visible mesh in the practice scene.",
+              "2. Tab into Edit Mode, A to pick every vertex. Press S, Shift+Z, type .35, Enter: narrow the box without changing its height.",
+              "3. Press Split faces into smaller faces once. Return to Object Mode; there should be a narrow vertical bar with a ring at its middle."],
+     "missing":"One connected, narrow upright, subdivided box (26 vertices, 24 four-sided faces) is needed. A plain box or disconnected parts cannot prove a flexible skin.",
+     "tools":["add_cube","start_shaping","split_faces"],"run":_skin_reference_mesh,"check":_check_skin_mesh},
+    {"title":"Put two connected bones down its centre","skill":"Bone hierarchy and rest position",
+     "how":"The lower bone starts at the bottom and the upper bone continues from the middle. They share the joint; the mesh bends around it.",
+     "teach":["1. In Object Mode add a skeleton bone at the world origin. In Armature Edit Mode pick the bone and move it down one unit (G Z -1 Enter), if you started with the default box.",
+              "2. Pick its top tip at the middle of the bar. Press E, Z, 1, Enter to extrude a second connected bone up to the top. In Bone Properties name the lower bone Lower and the upper Upper, and leave Deform checked on both.",
+              "3. Tab to Object Mode. Set the armature's Object Properties > Viewport Display > In Front if the mesh hides the bones. If you moved the bar, align the bone head, joint and tip with its bottom, middle and top instead of using the default coordinates."],
+     "missing":"One two-bone deform armature, connected parent-child chain, resting along the bar from bottom through its middle to top. Return from Armature Edit Mode to inspect the actual rest skeleton.",
+     "tools":["add_skeleton"],"run":_skin_reference_chain,"check":_check_skin_chain},
+    {"title":"Tell each bone which vertices it owns","skill":"Vertex-group weights blend at the joint",
+     "how":"The armature modifier uses weights: 1 is fully attached, 0 has no influence. The middle ring belongs half to each bone so it bends instead of snapping.",
+     "teach":["1. In Object Mode select the bar, then Shift-select the armature last. Press Ctrl+P > Armature Deform > With Empty Groups. This adds an Armature modifier and a group for each bone.",
+              "2. Select only the bar and Tab into Edit Mode. Use vertex selection (1), front view (Numpad 1), X-ray (Alt+Z), Alt+A to deselect, B to box-select the BOTTOM ring. In Object Data Properties > Vertex Groups choose Lower, set Weight 1, click Assign.",
+              "3. Deselect, box-select TOP ring, choose Upper, Weight 1, Assign. Deselect, box-select only MIDDLE ring, choose Lower, Weight .5, Assign, then Upper, Weight .5, Assign. Both groups must be assigned to the same middle vertices.",
+              "4. Tab back to Object Mode. Buddy reads the real modifier and group weights; simply parenting the bar to a bone cannot pass."],
+     "missing":"A working Armature modifier targeting the actual two-bone rig, with lower vertices weighted mainly to Lower, upper to Upper, and middle shared, normalized weights. No shape keys or other active modifiers in this first exercise. Return to Object Mode after assigning vertices.",
+     "tools":[],"run":_skin_reference_weights,"check":_check_skin_weights},
+    {"title":"Bend the actual skin","skill":"A pose deforms vertices, without changing the rest mesh",
+     "how":"Move the upper bone in Pose Mode. The upper part should follow, the middle should blend, and the bottom should stay put. This is not animation yet; it is proof the rig works.",
+     "teach":["1. Select the skeleton and choose Pose Mode (top-left mode menu). Pick the upper bone only.",
+              "2. Press R Z Z to rotate about the bone's local Z side axis, type 35, Enter. This bends the bar across its length rather than twisting along the bone's local Y axis.",
+              "3. Watch the skin bend. The bottom stays fixed and the middle blends. Buddy compares the real evaluated mesh to its rest coordinates; a moving bone with an unmoving or rigidly parented box cannot pass."],
+     "missing":"Rotate the upper bone roughly 15–74 degrees across the bar. The evaluated upper vertices must move, the middle must deform, and the lower vertices must stay close to their rest locations.",
+     "tools":[],"run":_skin_reference_deform,"check":_check_skin_deform},
+]
+
+
+# -- first dedicated Geometry Nodes craft -----------------------------
+
+def _repeat_group(context):
+    meshes=[o for o in context.scene.objects if o.type=='MESH' and o.visible_get(view_layer=context.view_layer) and not o.hide_render]
+    if len(meshes)!=1:return None
+    obj=meshes[0]
+    if obj.mode!='OBJECT' or context.object!=obj or obj.data.shape_keys is not None:return None
+    # One small connected practice box, not three objects or a pre-duplicated mesh.
+    if (len(obj.data.vertices),len(obj.data.edges),len(obj.data.polygons))!=(8,12,6) or any(len(p.vertices)!=4 or p.area<=1e-8 for p in obj.data.polygons):return None
+    if any(not math.isfinite(x) for v in obj.data.vertices for x in v.co):return None
+    seen={0}
+    for _ in range(8):
+        for e in obj.data.edges:
+            a,b=e.vertices
+            if a in seen or b in seen:seen.update((a,b))
+    if len(seen)!=8:return None
+    mods=[m for m in obj.modifiers if m.show_viewport or m.show_render]
+    if len(mods)!=1:return None
+    mod=mods[0]
+    if mod.type!='NODES' or not mod.show_viewport or not mod.show_render:return None
+    group=mod.node_group
+    if group is None or group.bl_idname!='GeometryNodeTree':return None
+    if not hasattr(group,'interface'):return None
+    sockets=[s for s in group.interface.items_tree if s.item_type=='SOCKET']
+    if sorted((s.in_out,s.socket_type) for s in sockets)!=[('INPUT','NodeSocketGeometry'),('OUTPUT','NodeSocketGeometry')]:return None
+    ins=[n for n in group.nodes if n.bl_idname=='NodeGroupInput']
+    outs=[n for n in group.nodes if n.bl_idname=='NodeGroupOutput']
+    if len(ins)!=1 or len(outs)!=1 or not outs[0].is_active_output:return None
+    return obj,group,ins[0],outs[0]
+
+
+def _repeat_graph(context):
+    state=_repeat_group(context)
+    if state is None:return None
+    obj,group,inp,out=state
+    types=['GeometryNodeMeshLine','GeometryNodeInstanceOnPoints','GeometryNodeRealizeInstances']
+    nodes=[]
+    for t in types:
+        matches=[n for n in group.nodes if n.bl_idname==t]
+        if len(matches)!=1:return None
+        nodes.append(matches[0])
+    line,instance,realize=nodes
+    # Exactly the live exercise graph, no alternative or muted path.
+    if len(group.nodes)!=5 or any(n.mute for n in group.nodes) or line.mode!='OFFSET':return None
+    links={(l.from_node.name,l.from_socket.name,l.to_node.name,l.to_socket.name) for l in group.links if l.is_valid and not l.is_muted}
+    expected={(line.name,'Mesh',instance.name,'Points'),
+              (inp.name,'Geometry',instance.name,'Instance'),
+              (instance.name,'Instances',realize.name,'Geometry'),
+              (realize.name,'Geometry',out.name,'Geometry')}
+    if len(group.links)!=4 or links!=expected:return None
+    return obj,line,instance,realize
+
+
+def _check_repeat_group(context):return _repeat_group(context) is not None
+
+def _check_repeat_graph(context):return _repeat_graph(context) is not None
+
+
+def _check_repeat_result(context):
+    state=_repeat_graph(context)
+    if state is None:return False
+    obj,line,instance,realize=state
+    offset=line.inputs['Offset'].default_value
+    start=line.inputs['Start Location'].default_value
+    if (line.inputs['Count'].default_value!=3 or not all(math.isfinite(v) for v in (*offset,*start))
+            or max(abs(v) for v in start)>1e-6 or abs(offset.y)>1e-6 or abs(offset.z)>1e-6):return False
+    world=obj.matrix_world.to_3x3()
+    determinant=world.determinant()
+    if not math.isfinite(determinant) or determinant==0:return False
+    if any(not math.isfinite(x) for row in obj.matrix_world for x in row):return False
+    base=[v.co.copy() for v in obj.data.vertices]
+    width=max(v.x for v in base)-min(v.x for v in base)
+    if width<=1e-6 or not width+1e-4<offset.x<=1000:return False
+    # Native evaluated mesh, not node names or the original mesh count alone.
+    # Compare the exact three translated copies in object space, independent
+    # of evaluation vertex ordering. Nodes remain non-destructive.
+    evaluated=obj.evaluated_get(context.evaluated_depsgraph_get());mesh=evaluated.to_mesh()
+    if mesh is None:return False
+    try:
+        if (len(mesh.vertices),len(mesh.edges),len(mesh.polygons))!=(24,36,18):return False
+        if any(not math.isfinite(x) for v in mesh.vertices for x in v.co):return False
+        expected=sorted((v.x+i*offset.x,v.y,v.z) for i in range(3) for v in base)
+        actual=sorted(tuple(v.co) for v in mesh.vertices)
+        # Match nearest unconsumed vertex instead of relying on float sort tie order.
+        remaining=list(actual)
+        tol=max(1e-5,(offset.x+width)*1e-6)
+        for want in expected:
+            j=next((j for j,v in enumerate(remaining) if max(abs(a-b) for a,b in zip(want,v))<=tol),None)
+            if j is None:return False
+            remaining.pop(j)
+        if remaining:return False
+        # Each repeated island must be connected and have original topology.
+        groups=[set() for _ in range(3)]
+        lo=min(v.x for v in base); hi=max(v.x for v in base)
+        for v in mesh.vertices:
+            hits=[i for i in range(3) if lo+i*offset.x-tol<=v.co.x<=hi+i*offset.x+tol]
+            if len(hits)!=1:return False
+            groups[hits[0]].add(v.index)
+        for verts in groups:
+            edges=[e for e in mesh.edges if set(e.vertices)<=verts]
+            faces=[p for p in mesh.polygons if set(p.vertices)<=verts]
+            if len(verts)!=8 or len(edges)!=12 or len(faces)!=6 or any(len(p.vertices)!=4 or p.area<=1e-8 for p in faces):return False
+            seen={next(iter(verts))}
+            for _ in range(8):
+                for e in edges:
+                    a,b=e.vertices
+                    if a in seen or b in seen:seen.update((a,b))
+            if seen!=verts:return False
+        return True
+    finally:evaluated.to_mesh_clear()
+
+
+def _repeat_reference_group(context):
+    if _check_repeat_group(context):return
+    if context.mode!='OBJECT':return
+    obj=context.object
+    if obj is None or obj.type!='MESH' or obj.modifiers or len(obj.data.vertices)!=8:return
+    if len([o for o in context.scene.objects if o.type=='MESH'])!=1:return
+    mod=obj.modifiers.new('Repeat practice','NODES')
+    group=bpy.data.node_groups.new('Repeat practice','GeometryNodeTree');mod.node_group=group
+    group.interface.new_socket(name='Geometry',in_out='INPUT',socket_type='NodeSocketGeometry')
+    group.interface.new_socket(name='Geometry',in_out='OUTPUT',socket_type='NodeSocketGeometry')
+    inp=group.nodes.new('NodeGroupInput');out=group.nodes.new('NodeGroupOutput')
+    inp.location=(-500,100);out.location=(500,100)
+    group.links.new(inp.outputs['Geometry'],out.inputs['Geometry'])
+    context.view_layer.update()
+
+
+def _repeat_reference_graph(context):
+    if _check_repeat_graph(context):return
+    _repeat_reference_group(context);state=_repeat_group(context)
+    if state is None:return
+    obj,group,inp,out=state
+    # Never replace a learner's existing graph.
+    if len(group.nodes)!=2 or len(group.links)!=1:return
+    link=group.links[0]
+    if link.from_node!=inp or link.to_node!=out:return
+    group.links.remove(link)
+    line=group.nodes.new('GeometryNodeMeshLine');line.mode='OFFSET';line.location=(-500,-100)
+    instance=group.nodes.new('GeometryNodeInstanceOnPoints');instance.location=(-150,100)
+    realize=group.nodes.new('GeometryNodeRealizeInstances');realize.location=(170,100)
+    group.links.new(line.outputs['Mesh'],instance.inputs['Points'])
+    group.links.new(inp.outputs['Geometry'],instance.inputs['Instance'])
+    group.links.new(instance.outputs['Instances'],realize.inputs['Geometry'])
+    group.links.new(realize.outputs['Geometry'],out.inputs['Geometry'])
+    context.view_layer.update()
+
+
+def _repeat_reference_result(context):
+    if _check_repeat_result(context):return
+    _repeat_reference_graph(context);state=_repeat_graph(context)
+    if state is None:return
+    obj,line,_,_=state
+    width=max(v.co.x for v in obj.data.vertices)-min(v.co.x for v in obj.data.vertices)
+    line.inputs['Count'].default_value=3
+    line.inputs['Start Location'].default_value=(0,0,0)
+    line.inputs['Offset'].default_value=(max(3.,width+1.),0,0)
+    context.view_layer.update()
+
+
+GEOMETRY_REPEAT_STEPS=[
+    {'title':'Give one box a node recipe','skill':'Geometry Nodes keeps the original mesh and computes a new result',
+     'how':'Start with one default box in a separate practice scene. A Geometry Nodes modifier holds a reusable graph instead of changing the box itself.',
+     'teach':['1. Select the default box in Object Mode (or add one); keep only this mesh in the practice scene.',
+              '2. In Buddy Model click the Editor Type picker in the bottom Timeline editor (not the 3D view) and choose Geometry Node Editor. Drag its top border upward for room. Keep the box selected. Click New in the editor header; this adds a Geometry Nodes modifier and a Group Input / Group Output graph.',
+              '3. If Buddy changes the workspace, choose Geometry Node Editor again. The two green Geometry sockets should be linked; the box still looks the same.'],
+     'missing':'One connected box with one active Geometry Nodes modifier and real geometry input/output sockets. No extra visible mesh or other active modifier.',
+     'tools':['add_cube'],'run':_repeat_reference_group,'check':_check_repeat_group},
+    {'title':'Make a line of places and repeat the box','skill':'Points are positions; instances reuse the input geometry',
+     'how':'The line supplies positions, Instance on Points puts the original box at those positions, and Realize Instances turns the result into actual mesh geometry for this exercise.',
+     'teach':['1. In the Geometry Node Editor press Shift+A, search Mesh Line and place it. Search Instance on Points, then Realize Instances. Keep Mesh Line in Offset mode.',
+              '2. Replace the original green link: drag Mesh Line Mesh to Instance on Points Points, Group Input Geometry to Instance, then Instances to Realize Instances Geometry.',
+              '3. Connect Realize Instances Geometry to Group Output Geometry. Keep the original Group Input and Group Output. Press Home over the node editor if the nodes are outside the view.'],
+     'missing':'The actual four links must connect Mesh Line, Group Input, Instance on Points, Realize Instances and Group Output. Muted or disconnected nodes do not count.',
+     'tools':[],'run':_repeat_reference_graph,'check':_check_repeat_graph},
+    {'title':'Make three separated copies without editing the box','skill':'Changing one recipe setting changes a whole evaluated result',
+     'how':'The line count changes the number of repeated boxes and the offset is the gap. Blender still stores just one source mesh.',
+     'teach':['1. In Mesh Line set Count to 3. Set Start Location X/Y/Z to 0. Set Offset X to 3, Y/Z to 0. If your box is wider than two units, increase X until the boxes are separate.',
+              '2. In the 3D view, press Numpad . to frame the selected object if needed. You should see three separate boxes along local X.',
+              '3. Change Count to 2 and back to 3 to see the graph respond. Return to 3. Buddy checks the real evaluated mesh, not the number typed into the node.'],
+     'missing':'Three separated evaluated copies of the original box along local X: the original eight vertices remain eight, while the graph produces 24 vertices and 18 faces. Zero gap, missing geometry or extra copies cannot pass.',
+     'tools':[],'run':_repeat_reference_result,'check':_check_repeat_result},
+]
+
 PACKAGES = [
     {"id": "donut",
      "name": "Make a Donut",
@@ -30500,6 +31554,31 @@ PACKAGES = [
               "it with a finished model and work the steps "
               "against your own scene.",
      "steps": LOOK_REAL_STEPS},
+    {"id": "material_surfaces", "kind": "flow",
+     "name": "Paint two different surfaces",
+     "byline": "Materials: give two faces different colours, then compare matte and shiny.",
+     "intro": "The first materials exercise: actual assigned Principled surfaces, not a model-making project. You choose the colours and judge how they look; the scene proves the assignments and roughness.",
+     "steps": MATERIAL_SURFACE_STEPS},
+    {"id": "lighting_key_fill", "kind": "flow",
+     "name": "Light a shape from two sides",
+     "byline": "Lighting: one key softbox and a weaker fill on the opposite side.",
+     "intro": "The first dedicated lighting exercise: frame one shape, aim a real area light, then add an independently aimed weaker fill. The scene proves the geometry and light settings; you judge the picture.",
+     "steps": LIGHTING_KEY_FILL_STEPS},
+    {"id":"uv_sheet_islands","kind":"flow",
+     "name":"Unwrap a sheet into two texture islands",
+     "byline":"UV mapping: mark a middle seam, then flatten and pack the two halves.",
+     "intro":"The first dedicated UV layout exercise: one connected sheet, two real seams, two separate non-overlapping islands in texture space. You do the steps; Buddy reads actual seam and UV data.",
+     "steps":UV_SHEET_STEPS},
+    {"id":"skin_two_bones","kind":"flow",
+     "name":"Bend one mesh with two skeleton bones",
+     "byline":"Rigging: connect a simple skeleton, give the mesh weights and prove real skin deformation.",
+     "intro":"The first dedicated skinning exercise: one connected mesh, two deform bones, normalized vertex weights and a visibly bending pose. No animation keys needed and no rigid separate parts.",
+     "steps":SKINNING_STEPS},
+    {"id":"geometry_repeat","kind":"flow",
+     "name":"Repeat a shape with Geometry Nodes",
+     "byline":"Geometry Nodes: build a line of positions and repeat one original shape.",
+     "intro":"The first dedicated Geometry Nodes exercise: one source box, a real node graph and three separated evaluated copies. It is not the whole procedural modeling craft.",
+     "steps":GEOMETRY_REPEAT_STEPS},
     {"id": "print_ready",
      "kind": "flow",
      "name": "Get it ready for 3D printing",
@@ -32829,6 +33908,7 @@ class BUDDY_OT_tour_start(Operator):
         import time
         global _EXPERT_TIP, _TOUR_TIP_STEP
         pkg = PACKAGES_BY_ID.get(self.package or "donut", PACKAGES[0])
+        context.scene.buddy_own_project = False
         context.scene.buddy_tour_package = pkg["id"]
         context.scene.buddy_tour_started = True
         _CONDUCT["key"] = None
@@ -33381,6 +34461,8 @@ def _fault_message(settings, exc):
                     "open Codex itself and check it's signed in and "
                     "well.")
         if kind == "empty_reply":
+            if service == "CODEX":
+                return "Codex finished without a final reply. You can ask again."
             return ("The expert answered with nothing readable. "
                     "Ask once more - if it repeats, the model name "
                     "in the setup may not be one the service knows.")
@@ -33391,20 +34473,88 @@ def _fault_message(settings, exc):
             "in the add-on's preferences shows the ways to connect.")
 
 
-def _run_cli(argv, timeout=120, include_stderr=False, *, input_text=None):
-    """Run one of the AI companies' own programs and return what it
-    prints. This is the ONLY way Buddy talks to a subscription
-    login: through the company's own program, never through a
-    copied login."""
+def _run_observed_cli(argv, timeout, cwd, input_text, on_start, on_output):
+    """Observe process start and first output without recording stream content."""
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE if input_text is not None else None,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+    deadline = time.monotonic() + timeout
+    received = threading.Event()
+    stdout, stderr = bytearray(), bytearray()
+
+    def drain(stream, output):
+        try:
+            with stream:
+                for chunk in iter(lambda: stream.read1(4096), b""):
+                    received.set()
+                    output.extend(chunk)
+        except OSError:
+            pass  # Interrupted pipes are handled by the exit status or timeout.
+
+    def write_input():
+        try:
+            with process.stdin as stream:
+                stream.write(input_text.encode("utf-8", errors="replace"))
+        except OSError:
+            pass  # The exit status and stderr describe an early child exit.
+
+    threads = [threading.Thread(target=drain, args=(process.stdout, stdout), daemon=True),
+               threading.Thread(target=drain, args=(process.stderr, stderr), daemon=True)]
+    if input_text is not None:
+        threads.append(threading.Thread(target=write_input, daemon=True))
+
+    def remaining():
+        return max(0, deadline - time.monotonic())
+
+    try:
+        if on_start is not None:
+            on_start()
+        for thread in threads:
+            thread.start()
+        reported = False
+        if on_output is not None:
+            while process.poll() is None and remaining():
+                if received.wait(min(0.05, remaining())):
+                    break
+            if received.is_set():
+                on_output()
+                reported = True
+        process.wait(timeout=remaining())
+        for thread in threads:
+            thread.join(remaining())
+        if any(thread.is_alive() for thread in threads):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if on_output is not None and not reported and received.is_set():
+            on_output()
+    except BaseException:
+        # Kill only the process we launched. Do not block on pipes inherited
+        # by another process after a Windows batch shim exits.
+        if process.poll() is None:
+            try:
+                process.kill()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        raise
+
+    def decode(output):
+        return output.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    return subprocess.CompletedProcess(argv, process.returncode, decode(stdout), decode(stderr))
+
+
+def _run_cli(argv, timeout=120, include_stderr=False, *, input_text=None,
+             on_start=None, on_output=None):
+    """Use the provider's own program for subscription login and read the reply."""
     if os.name == "nt" and str(argv[0]).lower().endswith((".cmd", ".bat")):
-        # Windows cannot run a .cmd/.bat file directly - it has to
-        # go through the command shell. The npm-installed Codex is
-        # a .cmd, which is exactly why "setting up Codex doesn't
-        # work" on Windows when a program is launched naively.
+        # Windows needs a shell to run npm's .cmd/.bat shims.
         argv = ["cmd", "/c"] + list(argv)
-    proc = subprocess.run(argv, input=input_text, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout, cwd=tempfile.gettempdir())
+    cwd = tempfile.gettempdir()
+    if on_start is not None or on_output is not None:
+        proc = _run_observed_cli(argv, timeout, cwd, input_text, on_start, on_output)
+    else:
+        proc = subprocess.run(argv, input=input_text, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, cwd=cwd)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-200:]
         raise RuntimeError(tail or "the AI program didn't answer")
@@ -33469,15 +34619,22 @@ def _find_codex():
     return None
 
 
-def _codex_login_status(path):
+def _codex_login_status(path, *, progress=None):
     """Ask the Codex program itself whether it's signed in:
     'in', 'out', or 'unknown' (the check itself failed - proceed
     and let the ask speak). Uses the program's own status
     command; Buddy never touches the login itself."""
+    options = {}
+    if progress is not None:
+        progress("checking_login")
+        options["on_start"] = lambda: progress("login_process_started")
     try:
-        out = _run_cli([path, "login", "status"], timeout=20, include_stderr=True)
+        out = _run_cli([path, "login", "status"], timeout=20, include_stderr=True, **options)
     except Exception:
         return "unknown"
+    finally:
+        if progress is not None:
+            progress("login_check_finished")
     text = (out or "").lower()
     if "not logged in" in text or "not signed in" in text:
         return "out"
@@ -33486,43 +34643,45 @@ def _codex_login_status(path):
     return "unknown"
 
 
-def _ask_via_codex(system, user):
+def _ask_via_codex(system, user, *, progress=None):
     path = _find_codex()
     if not path:
         raise _ExpertFault("codex_missing")
-    if _codex_login_status(path) == "out":
+    login_options = {"progress": progress} if progress is not None else {}
+    if _codex_login_status(path, **login_options) == "out":
         raise _ExpertFault("codex_signed_out")
-    # Take the reply from the program's own final-message file,
-    # not its whole output: the raw output can carry the agent's
-    # working narration, which padded answers and tripped the
-    # connection test on a working route.
+    # The final-message file is the reply. CLI streams may contain
+    # working narration and are only used for progress and error checks.
     fd, outfile = tempfile.mkstemp(prefix="buddy_codex_",
                                    suffix=".txt")
     os.close(fd)
     try:
-        out = ""
+        options = {}
+        if progress is not None:
+            progress("starting_codex")
+            options["on_start"] = lambda: progress("codex_process_started")
+            options["on_output"] = lambda: progress("codex_first_output")
         try:
             # A full plan's Blender tool list exceeds the Windows command-line limit.
-            out = _run_cli([path, "exec", "-s", "read-only",
-                            "--skip-git-repo-check",
-                            "--output-last-message", outfile, "-"],
-                           input_text=f"{system}\n\n{user}")
+            _run_cli([path, "exec", "-s", "read-only",
+                      "--skip-git-repo-check",
+                      "--output-last-message", outfile, "-"],
+                     input_text=f"{system}\n\n{user}", **options)
         except subprocess.TimeoutExpired:
             raise _ExpertFault("timeout") from None
         except RuntimeError as exc:
             tail = str(exc)
             if "not logged in" in tail.lower() or \
                     "sign in" in tail.lower() or "login" in tail.lower():
-                raise _ExpertFault("codex_signed_out")
-            raise _ExpertFault("codex_failed", tail[-140:])
-        text = ""
+                raise _ExpertFault("codex_signed_out") from None
+            raise _ExpertFault("codex_failed") from None
+        except OSError:
+            raise _ExpertFault("codex_failed") from None
         try:
             with open(outfile, encoding="utf-8") as fh:
                 text = fh.read().strip()
-        except OSError:
-            text = ""
-        if not text:
-            text = (out or "").strip()
+        except (OSError, UnicodeError):
+            raise _ExpertFault("empty_reply") from None
     finally:
         try:
             os.unlink(outfile)
@@ -33530,6 +34689,8 @@ def _ask_via_codex(system, user):
             pass
     if not text:
         raise _ExpertFault("empty_reply")
+    if progress is not None:
+        progress("codex_final_answer")
     return text
 
 
@@ -33580,7 +34741,7 @@ def _scene_summary(context):
     except Exception:
         brush = ""
     checks, current = (tour_state(context)
-                       if getattr(context.scene, "buddy_tour_started", False)
+                       if not _own_project_active(context) and getattr(context.scene, "buddy_tour_started", False)
                        else (None, None))
     tour = ""
     if checks is not None:
@@ -33594,7 +34755,7 @@ def _scene_summary(context):
 
 
 def _expert_system_prompt():
-    buttons = "; ".join(f"{a['id']} = {a['plain']}" for a in _expert_buttons().values())
+    buttons = "; ".join(f"{a['id']} = {a['plain']}" for a in _expert_buttons(advice=True).values())
     return (
         "You are the Buddy Expert, a patient Blender teacher inside a "
         "beginner add-on called Blender Buddy. Rules: answer in plain "
@@ -33609,9 +34770,10 @@ def _expert_system_prompt():
 _AGENT_OPS_CACHE = None
 
 
-def _expert_buttons():
+def _expert_buttons(*, advice=False):
     stale = _stale_map()
-    return {a["id"]: a for a in ACTIONS if a["id"] not in stale
+    actions = ACTIONS if advice else ACTIONS_BY_ID.values()
+    return {a["id"]: a for a in actions if a["id"] not in stale
             and not (a["kind"] == "custom" and a["target"] in _EXPERT_MANUAL_ACTIONS)
             and not (a["kind"] == "op" and a["target"] in _REFUSED_TOOLS)}
 
@@ -33620,6 +34782,9 @@ def _plan_tools():
     return {entry["idname"]: entry for entry in build_index()
             if entry["cat"] in _PLAN_TOOL_CATEGORIES
             and entry["idname"] not in _REFUSED_TOOLS
+            # To Sphere needs a factor. A parameterless execution can report
+            # FINISHED without changing the mesh.
+            and entry["idname"] != "transform.tosphere"
             and not entry.get("file_operator")}
 
 
@@ -33637,6 +34802,28 @@ def _agent_ops_list():
              for e in _plan_tools().values()]
     _AGENT_OPS_CACHE = "\n".join(lines)
     return _AGENT_OPS_CACHE
+
+
+def _needs_earth_relief_source(question):
+    """Use the lookup prompt for explicit accuracy requests without a supplied source."""
+    return bool(re.fullmatch(
+        r"(?:please\s+)?make\s+(?:the\s+)?(?:selected|active)\s+(?:globe|sphere|mesh)\s+"
+        r"(?:topographically|bathymetrically)\s+accurate\s+(?:to|for)\s+(?:the\s+)?earth[.!]?",
+        question.strip(), flags=re.IGNORECASE,
+    ))
+
+
+def _expert_source_prompt():
+    return (
+        "You are Blender Buddy. This request needs measured Earth elevation or bathymetry data. "
+        "Use only the goal below. Do not use tools or open files. Buddy can check source links "
+        "after the user reviews and runs a lookup. The lookup leaves the scene unchanged. "
+        "Offer one source lookup with this format:\n"
+        "SUMMARY: <explain what source is needed>\n"
+        f"STEP: find:<1 to {_FIND_QUERY_MAX} printable search characters, with no URL>\n"
+        "Use relevant terms such as Earth, topography, bathymetry and NOAA ETOPO. "
+        "If you cannot suggest a source search, reply ADVICE: <the next action> with no steps."
+    )
 
 
 def _expert_agent_prompt(context=None):
@@ -33664,15 +34851,24 @@ def _expert_agent_prompt(context=None):
         "bounded tasks they ask for - you never do their whole "
         "project, and you prefer the smallest steps that do exactly "
         "what they asked. For a request to reshape the selected object, keep "
-        "that object and prefer a reversible modifier. Replace it only if "
-        "the user requests a replacement. Reply with a plan the add-on will run, "
+        "that object and prefer a reversible modifier. To turn a single "
+        "selected mesh into a sphere in Object Mode, use STEP: button:reshape_as_sphere. "
+        "This fits a sphere modifier to the object. A round-edged box or a separate sphere "
+        "does not meet this goal. "
+        "Replace the object only if the user requests a replacement. "
+        "Reply with a plan the add-on will run, "
         "step by step, in their Blender - they check it and press "
         "Run themselves. You can press buttons, run Blender tools, "
         "adjust exact settings (like giving them the precise sculpt "
         "brush they describe), apply node-tree styles, wire node "
         "trees, set colour ramps, look up real add-ons, models and "
         "textures, and grow simple ingredients (a low tree, a flat "
-        "picture of a thing). Format EXACTLY:\n"
+        "picture of a thing). Accurate changes based on measurements, scans, "
+        "or geographic data require a usable source. If the source or a named "
+        "tool is missing, offer one lookup as its own plan or explain what the "
+        "user needs next. Never describe changes as already made. "
+        "For that explanation alone, reply ADVICE: <plain advice and next action> "
+        "with no steps. For a plan, format EXACTLY:\n"
         "SUMMARY: <one plain sentence that teaches what the plan "
         "does and why>\n"
         "STEP: button:<id>   (an add-on button, preferred)\n"
@@ -33692,8 +34888,11 @@ def _expert_agent_prompt(context=None):
         "tree)\n"
         "STEP: ramp:<node name>:<position>=<#RRGGBB>;<position>="
         "<#RRGGBB>   (set a colour ramp's stops)\n"
-        "STEP: find:<words>   (look up real add-ons, models or "
-        "textures for these words)\n"
+        f"STEP: find:<words>   (look up source pages using 1 to "
+        f"{_FIND_QUERY_MAX} printable characters, with no URL; "
+        "include the dataset or tool name when known)\n"
+        "A lookup must be the only step. It returns checked source links "
+        "after review without downloading or importing assets or changing the scene.\n"
         "STEP: grow:tree   (grow a simple low tree as an "
         "ingredient)\n"
         "STEP: grow:sprite   (make a flat picture of the picked "
@@ -34563,6 +35762,17 @@ def _exec_ramp_step(context, step):
 # ---------------------------------------------------------------------
 
 _RESOURCE_CACHE = {}
+_FIND_QUERY_MAX = 160
+_FIND_SUMMARY = "This lookup checks source pages without editing the scene."
+_FIND_REVIEW = "Source lookup ready. Review the query, then press Run."
+_ETOPO_URL = "https://www.ncei.noaa.gov/products/etopo-global-relief-model"
+
+
+def _valid_find_query(words):
+    return (isinstance(words, str) and 0 < len(words) <= _FIND_QUERY_MAX
+            and words == words.strip() and words.isprintable()
+            and "://" not in words and not re.search(r"(?i)\bwww\.", words)
+            and any(char.isalnum() for char in words))
 
 
 def _fetch_json(url, timeout=10):
@@ -34584,17 +35794,27 @@ def _verify_url(url, timeout=6):
 
 
 def _find_resources(words):
-    """Named, real results whose links resolve - checked now,
-    not promised. Sources: the Blender Extensions catalogue and
-    Poly Haven's public asset index."""
+    """Main-thread entry point for script callers."""
     if not bpy.app.online_access:
         raise RuntimeError("Resource lookup needs Blender's online access. No websites were contacted.")
+    return _search_resources(words)
+
+
+def _search_resources(words):
+    """Check source pages after approval. Safe to run without Blender context."""
+    if not _valid_find_query(words):
+        raise ValueError(f"Use 1 to {_FIND_QUERY_MAX} printable search characters without a URL.")
+    tokens = [t for t in re.split(r"\W+", words.lower()) if len(t) > 2]
+    elevation = any(t.startswith(("topograph", "bathymetr")) for t in tokens)
+    if ("etopo" in tokens or ("earth" in tokens and elevation)) and _verify_url(_ETOPO_URL):
+        return [{"name": "ETOPO Global Relief Model (source documentation)",
+                 "url": _ETOPO_URL, "source": "NOAA NCEI"}]
     results = []
     ext_url = ("https://extensions.blender.org/search/?q="
-               + urllib.parse.quote(words))
+               + urllib.parse.quote(words, safe=""))
     if _verify_url(ext_url):
         results.append({
-            "name": f"Add-ons matching '{words}'",
+            "name": "Blender Extensions search page",
             "url": ext_url, "source": "Blender Extensions"})
     try:
         assets = _RESOURCE_CACHE.get("polyhaven")
@@ -34603,8 +35823,6 @@ def _find_resources(words):
                 "https://api.polyhaven.com/assets"
                 "?t=models,textures,hdris")
             _RESOURCE_CACHE["polyhaven"] = assets
-        tokens = [t for t in re.split(r"\W+", words.lower())
-                  if len(t) > 2]
         hits = []
         for aid, info in (assets or {}).items():
             name = str(info.get("name") or aid)
@@ -34864,6 +36082,9 @@ def _parse_plan(text):
     the 'left out' note tells the truth."""
     summary = ""
     steps = []
+    search = None
+    saw_search = False
+    saw_advice = False
     dropped = 0
     valid_tools = None
     valid_buttons = _expert_buttons()
@@ -34890,11 +36111,23 @@ def _parse_plan(text):
         line = _clean_plan_line(raw_line)
         if not line:
             continue
-        m = re.match(r"(?i)SUMMARY:\s*(.+)$", line)
+        m = re.match(r"(?i)SUMMARY\s*:\s*(.+)$", line)
         if m:
-            summary = m.group(1).strip()
+            summary = _before_expert_protocol(m.group(1))
             continue
-        m = re.match(r"(?i)STEP:\s*(button|tool|style|find):\s*(\S.*?)\s*$",
+        if re.match(r"(?i)ADVICE\s*:", line):
+            saw_advice = True
+            continue
+        m = re.match(r"(?i)STEP:\s*find\s*:(.*)$", line)
+        if m:
+            saw_search = True
+            query = m.group(1).strip(" ")
+            if search is None and _valid_find_query(query):
+                search = {"kind": "find", "id": query}
+            else:
+                dropped += 1
+            continue
+        m = re.match(r"(?i)STEP:\s*(button|tool|style):\s*(\S.*?)\s*$",
                      line)
         if m:
             kind, ident = m.group(1).lower(), m.group(2).strip()
@@ -34905,8 +36138,6 @@ def _parse_plan(text):
             elif kind == "style" and ident in STYLES \
                     and ident not in stale_styles:
                 keep({"kind": "style", "id": ident})
-            elif kind == "find" and 0 < len(ident) <= 60:
-                keep({"kind": "find", "id": ident})
             else:
                 dropped += 1
             continue
@@ -34993,6 +36224,12 @@ def _parse_plan(text):
             # A step-shaped line we couldn't read at all. It
             # counts - the old parser let these vanish silently.
             dropped += 1
+    # A lookup is reviewed and run alone. A provider can also explicitly
+    # return advice instead of proposing an edit.
+    if saw_search:
+        return summary, [search] if search else [], dropped + len(steps)
+    if saw_advice:
+        return summary, [], dropped + len(steps)
     return summary, steps, dropped
 
 
@@ -35050,6 +36287,9 @@ def _ask_via_claude(settings, system, user):
 
 def _ask_ai(settings, system, user):
     if settings.get("service") == "CODEX":
+        progress = settings.get("_codex_progress")
+        if progress is not None:
+            return _ask_via_codex(system, user, progress=progress)
         return _ask_via_codex(system, user)
     if settings.get("service") == "CLAUDE":
         return _ask_via_claude(settings, system, user)
@@ -35066,14 +36306,14 @@ def _ask_ai(settings, system, user):
 
 def _step_label(step):
     if step["kind"] == "button":
-        act = next((a for a in ACTIONS if a["id"] == step["id"]), None)
+        act = ACTIONS_BY_ID.get(step["id"])
         return act["plain"] if act else step["id"]
     if step["kind"] == "set":
         return f"Set {SETTINGS[step['id']]['label'].lower()} to {step['value']}"
     if step["kind"] == "style":
         return f"Style it: {STYLES[step['id']][0]}"
     if step["kind"] == "find":
-        return f"Find real add-ons, models and textures for: {step['id']}"
+        return f"Look up sources for {step['id']}"
     if step["kind"] == "node":
         if step["op"] == "add":
             plain = _NODE_ADD_TYPES.get(step["type"], step["type"])
@@ -35143,7 +36383,20 @@ class BUDDY_OT_open_prefs(Operator):
 # ---------------------------------------------------------------------
 
 _EXPERT_JOB = {"id": 0, "busy": False, "kind": "", "text": "",
-               "error": None, "extra": None, "settings": None, "future": None, "wm": None}
+               "error": None, "extra": None, "settings": None, "future": None, "wm": None,
+               "timing": {}}
+
+# Timestamp only these transport milestones. Never capture process output,
+# prompts, paths or account information in request timing.
+_CODEX_PROGRESS_LABELS = {
+    "checking_login": "Checking Codex sign-in",
+    "login_process_started": "Checking Codex sign-in",
+    "login_check_finished": "Starting Codex",
+    "starting_codex": "Starting Codex",
+    "codex_process_started": "Waiting for Codex",
+    "codex_first_output": "Codex is running",
+    "codex_final_answer": "Preparing the reply",
+}
 
 
 def _expert_selection(context):
@@ -35161,15 +36414,28 @@ def _expert_job_discard(*_args):
     # The worker owns only its own future. A late reply can never
     # publish into a different request, or into a newly opened file.
     _EXPERT_JOB.update(id=_EXPERT_JOB["id"] + 1, busy=False, kind="",
-                       future=None, extra=None, settings=None, wm=None, text="", error=None)
+                       future=None, extra=None, settings=None, wm=None,
+                       text="", error=None, timing={})
 
 
-def _expert_job_start(kind, settings, system, user, extra=None):
+def _expert_job_start(kind, settings, system, user, extra=None, *,
+                      worker=None, submitted=None):
     if _EXPERT_JOB["busy"]:
         raise RuntimeError("An expert request is already running.")
     settings = dict(settings, _loopback_only=not bpy.app.online_access)
     future = Future()
-    if settings.get("service") == "CODEX":
+    started = time.monotonic()
+    timing = {"submitted": started if submitted is None else submitted,
+              "job_started": started}
+
+    def record_progress(stage):
+        if stage in _CODEX_PROGRESS_LABELS:
+            timing.setdefault(stage, time.monotonic())
+
+    if kind == "find":
+        limit = 30
+    elif settings.get("service") == "CODEX":
+        settings["_codex_progress"] = record_progress
         limit = 140  # 20s for login status, then 120s for the reply.
     elif settings.get("service") == "LOCAL" or _is_local_url(settings.get("url")):
         limit = 300
@@ -35177,19 +36443,23 @@ def _expert_job_start(kind, settings, system, user, extra=None):
         limit = 30
     _EXPERT_JOB.update(id=_EXPERT_JOB["id"] + 1, busy=True, kind=kind,
                        text="", error=None, extra=extra, settings=settings,
-                       future=future, started=time.monotonic(), limit=limit, last_draw=-1,
-                       wm=bpy.context.window_manager)
+                       future=future, started=started, limit=limit, last_draw=None,
+                       wm=bpy.context.window_manager, timing=timing)
 
-    if not _expert_access_allowed(settings):
+    _card_tag_redraw()
+    allowed = bpy.app.online_access if kind == "find" else _expert_access_allowed(settings)
+    if not allowed:
         _expert_job_finish("", _ExpertFault("offline"))
         return
 
     def work():
+        timing["worker_started"] = time.monotonic()
         try:
-            text, err = _ask_ai(settings, system, user), None
+            text, err = (worker() if worker is not None else _ask_ai(settings, system, user)), None
         except Exception as exc:
             text, err = "", exc
-        future.set_result((time.monotonic(), text, err))
+        finished = timing["worker_finished"] = time.monotonic()
+        future.set_result((finished, text, err))
 
     if bpy.app.background:
         work()
@@ -35198,7 +36468,7 @@ def _expert_job_start(kind, settings, system, user, extra=None):
         return
     try:
         if not bpy.app.timers.is_registered(_expert_job_tick):
-            bpy.app.timers.register(_expert_job_tick, first_interval=0.15)
+            bpy.app.timers.register(_expert_job_tick, first_interval=0.05)
         threading.Thread(target=work, daemon=True).start()
     except Exception as exc:
         _expert_job_finish("", exc)
@@ -35224,11 +36494,11 @@ def _expert_job_tick():
             _expert_job_finish(text, err)
             return None
     elif now < deadline:
-        elapsed = int(now - job["started"])
-        if elapsed != job["last_draw"]:
-            job["last_draw"] = elapsed
+        status = (int(now - job["started"]), _expert_progress_label(job))
+        if status != job["last_draw"]:
+            job["last_draw"] = status
             _card_tag_redraw()
-        return 0.25
+        return 0.15
     _expert_job_finish("", _ExpertFault("timeout", str(job["limit"])))
     return None
 
@@ -35236,7 +36506,9 @@ def _expert_job_tick():
 def _expert_job_finish(text, err):
     wm = _EXPERT_JOB["wm"]
     kind = _EXPERT_JOB["kind"]
-    _EXPERT_JOB.update(kind="", busy=False, future=None, wm=None, text=text, error=err)
+    # Detach the timing snapshot from the worker, including after a timeout.
+    _EXPERT_JOB.update(kind="", busy=False, future=None, wm=None, text=text, error=err,
+                       timing=dict(_EXPERT_JOB["timing"]))
     try:
         if kind == "ask":
             _finish_ask(wm)
@@ -35244,6 +36516,8 @@ def _expert_job_finish(text, err):
             _finish_test(wm)
         elif kind == "replan":
             _finish_replan(wm)
+        elif kind == "find":
+            _finish_find(wm)
     except Exception as exc:
         # A bad reply must leave the card usable for a fresh request.
         _EXPERT_JOB["error"] = exc
@@ -35254,6 +36528,30 @@ def _expert_job_finish(text, err):
             wm.buddy_plan = ""
             wm.buddy_suggested = ""
             wm.buddy_answer = message
+    _EXPERT_JOB["timing"]["ui_ready"] = time.monotonic()
+    _card_tag_redraw()
+
+
+def _expert_job_stop_waiting():
+    job = _EXPERT_JOB
+    if not job["busy"]:
+        return
+    wm = job["wm"]
+    kind = job["kind"]
+    base = (job.get("extra") or {}).get("base", "")
+    timing = dict(job["timing"], stopped_waiting=time.monotonic())
+    _expert_job_discard()
+    _EXPERT_JOB["timing"] = timing
+    if kind == "test":
+        wm.buddy_expert_status = "Stopped waiting for the connection test."
+    elif kind == "replan":
+        wm.buddy_answer = (base + " Stopped waiting for revised steps.").strip()
+        wm.buddy_plan_report = wm.buddy_answer
+    elif kind == "find":
+        wm.buddy_answer = "Stopped waiting for the resource search."
+    else:
+        wm.buddy_answer = "Stopped waiting for the expert. You can ask again."
+    timing["ui_ready"] = time.monotonic()
     _card_tag_redraw()
 
 
@@ -35280,19 +36578,8 @@ class BUDDY_OT_expert_wait(Operator):
             self._stop(context)
             return {"FINISHED", "PASS_THROUGH"}
         if event.type == "ESC" and event.value == "PRESS":
-            kind = _EXPERT_JOB["kind"]
-            base = (_EXPERT_JOB.get("extra") or {}).get("base", "")
-            _expert_job_discard()
+            _expert_job_stop_waiting()
             self._stop(context)
-            wm = context.window_manager
-            if kind == "ask":
-                wm.buddy_answer = "Stopped waiting for the expert. You can ask again."
-            elif kind == "test":
-                wm.buddy_expert_status = "Stopped waiting for the connection test."
-            elif kind == "replan":
-                wm.buddy_answer = (base + " Stopped waiting for revised steps.").strip()
-                wm.buddy_plan_report = wm.buddy_answer
-            _card_tag_redraw()
             return {"CANCELLED"}
         return {"PASS_THROUGH"}
 
@@ -35313,11 +36600,59 @@ def _extract_suggestion(text):
     for line in (text or "").splitlines():
         m = re.match(r"(?i)\s*BUTTON:\s*([a-z0-9_]+)[.\s]*$", line)
         if m:
-            if m.group(1) in _expert_buttons():
+            if m.group(1) in _expert_buttons(advice=True):
                 suggested = m.group(1)
             continue
         kept.append(line)
     return "\n".join(kept).strip(), suggested
+
+
+def _before_expert_protocol(text):
+    return re.split(r"(?:^(?i:SUMMARY|STEP|ADVICE|BUTTON)|"
+                    r"\b(?:SUMMARY|STEP|ADVICE|BUTTON))\s*:", text, maxsplit=1)[0].strip()
+
+
+def _plan_advice(text):
+    """Keep prose and explicit advice, excluding the provider's plan protocol."""
+    lines = []
+    in_protocol = False
+    for raw in (text or "").splitlines():
+        if raw.strip().startswith(("```", "~~~")):
+            continue
+        line = _clean_plan_line(raw)
+        m = re.match(r"(?i)ADVICE\s*:\s*(.*)$", line)
+        if m:
+            in_protocol = False
+            line = m.group(1)
+        elif re.match(r"(?i)(SUMMARY|STEP|BUTTON)\s*:", line):
+            in_protocol = True
+        if not in_protocol and (prose := _before_expert_protocol(line)):
+            lines.append(prose)
+    return "\n".join(lines)
+
+
+def _finish_find(wm):
+    global _EXPERT_TIP
+    fault = _EXPERT_JOB["error"]
+    results = _EXPERT_JOB["text"] if fault is None else []
+    query = (_EXPERT_JOB.get("extra") or {}).get("query", "")
+    wm.buddy_find = json.dumps(results) if results else ""
+    if results:
+        listing = "\n".join(f"{r['name']} ({r['source']})\n{r['url']}" for r in results)
+        answer = (f"Found for '{query}'. The scene is unchanged. "
+                  f"Review these source links before choosing what to use.\n\n{listing}")
+    elif isinstance(fault, _ExpertFault) and fault.kind == "offline":
+        answer = ("Resource lookup needs Blender's online access. "
+                  "Enable it, then ask to look up the source again. The scene is unchanged.")
+    elif isinstance(fault, _ExpertFault) and fault.kind == "timeout":
+        answer = "The source lookup timed out. The scene is unchanged. Try a shorter search."
+    elif fault is not None:
+        answer = "The source lookup couldn't finish. The scene is unchanged. Try again."
+    else:
+        answer = ("No source links could be verified. The scene is unchanged. "
+                  "Try a dataset name or a shorter search.")
+    wm.buddy_answer = wm.buddy_plan_report = answer
+    _EXPERT_TIP = "Source lookup finished."
 
 
 def _finish_ask(wm):
@@ -35333,10 +36668,13 @@ def _finish_ask(wm):
         return
     if extra.get("agent"):
         summary, steps, dropped = _parse_plan(text)
+        if extra.get("source_only"):
+            steps = [step for step in steps if step["kind"] == "find"]
         if steps:
             wm.buddy_plan = json.dumps(steps)
             _EXPERT_JOB["reviewed_target"] = (wm.buddy_plan, extra.get("target"))
-            wm.buddy_plan_summary = summary or question
+            lookup = steps[0]["kind"] == "find"
+            wm.buddy_plan_summary = _FIND_SUMMARY if lookup else summary or question
             wm.buddy_plan_retried = ""
             wm.buddy_answer = ""
             wm.buddy_suggested = ""
@@ -35345,27 +36683,23 @@ def _finish_ask(wm):
                     "couldn't be verified, so those were left out."
                     if dropped else "")
             wm.buddy_plan_report = (
-                f"Plan ready: {len(steps)} steps.{note} "
-                "Check them below, then press Run.")
+                _FIND_REVIEW if lookup else f"Plan ready: {len(steps)} steps.{note} "
+                               "Check them below, then press Run.")
             _EXPERT_TIP = (f"Plan ready: {len(steps)} steps. "
                            "Press Run these steps.")
             return
-        # No usable plan came back. Say so, and show what DID
-        # come back labelled as advice - the old code silently
-        # made a second call and presented its answer as if the
-        # first had never happened.
-        advice, suggested = _extract_suggestion(text)
+        advice = ("Accurate Earth relief needs measured elevation and bathymetry data. "
+                  "Ask Buddy to find a source, or specify the dataset you already have."
+                  if extra.get("source_only") else _plan_advice(text))
         wm.buddy_answer = (
-            "The expert's plan didn't come through in a shape "
-            "Buddy can run, so here is its answer as advice "
-            "instead:\n" + advice if advice else
-            "The expert answered, but not in a shape Buddy can "
-            "turn into steps or advice. Ask it another way - a "
-            "smaller, single task works best.")
-        wm.buddy_suggested = suggested
+            "The scene is unchanged. " + (advice or
+                "Buddy has no steps to run. If this edit depends on source data, "
+                "ask to look up that source first, or try a smaller single task."))
+        wm.buddy_suggested = ""
         return
-    answer, suggested = _extract_suggestion(text)
-    wm.buddy_answer = answer
+    advice, suggested = _extract_suggestion(text)
+    answer = _plan_advice(advice)
+    wm.buddy_answer = answer or "Ask again for a plain-language answer."
     wm.buddy_suggested = suggested
     first = answer.split(". ")[0].strip()
     _EXPERT_TIP = (first[:110] + ("..." if len(first) > 110 else ""))
@@ -35384,14 +36718,16 @@ class BUDDY_OT_ask_expert(Operator):
         return not _EXPERT_JOB["busy"]
 
     def execute(self, context):
+        submitted = time.monotonic()
         wm = context.window_manager
         settings = _expert_settings()
         question = (wm.buddy_ask or "").strip()
         # A displayed plan belongs to the preceding question. Retire it
         # before returning any local answer, setup error, or new request.
         _EXPERT_JOB["reviewed_target"] = None
+        _EXPERT_JOB["timing"] = {}
         wm.buddy_plan = wm.buddy_plan_summary = wm.buddy_plan_report = ""
-        wm.buddy_plan_retried = wm.buddy_answer = wm.buddy_suggested = ""
+        wm.buddy_plan_retried = wm.buddy_answer = wm.buddy_suggested = wm.buddy_find = ""
         if not question:
             wm.buddy_answer = ("Type a question first - anything, "
                                "in your own words.")
@@ -35408,15 +36744,21 @@ class BUDDY_OT_ask_expert(Operator):
             wm.buddy_suggested = ""
             return {"CANCELLED"}
         agent = wm.buddy_agent
-        if agent:
+        source_only = (agent and settings.get("service") == "CODEX"
+                       and _needs_earth_relief_source(question))
+        if source_only:
+            system = _expert_source_prompt()
+            user = f"Goal: {question}"
+        elif agent:
             system = _expert_agent_prompt(context)
             user = f"{_scene_summary(context)}\n\nGoal: {question}"
         else:
             system = _expert_system_prompt()
             user = f"{_scene_summary(context)}\n\nQuestion: {question}"
         _expert_job_start("ask", settings, system, user,
-                          extra={"question": question, "agent": agent,
-                                 "target": _expert_selection(context) if agent else None})
+                          extra={"question": question, "agent": agent, "source_only": source_only,
+                                 "target": _expert_selection(context) if agent else None},
+                          submitted=submitted)
         if bpy.app.background:
             self.report({"INFO"}, "The expert answered in the floating card.")
         return {"FINISHED"}
@@ -35453,11 +36795,11 @@ def _finish_replan(wm):
         wm.buddy_answer = ""
         wm.buddy_plan = json.dumps(new_steps)
         _EXPERT_JOB["reviewed_target"] = (wm.buddy_plan, (_EXPERT_JOB.get("extra") or {}).get("target"))
-        wm.buddy_plan_summary = summary or wm.buddy_plan_summary
+        lookup = new_steps[0]["kind"] == "find"
+        wm.buddy_plan_summary = _FIND_SUMMARY if lookup else summary or wm.buddy_plan_summary
         wm.buddy_plan_retried = "1"
-        wm.buddy_plan_report = (
-            base + " The expert replanned around it - check the "
-            "new plan below and press Run again.")
+        wm.buddy_plan_report = base + " " + (_FIND_REVIEW if lookup else
+            "The expert revised the plan. Review it below and press Run again.")
         _EXPERT_TIP = "The plan hit a snag; the expert replanned."
     else:
         wm.buddy_plan_report = base
@@ -35577,13 +36919,24 @@ class BUDDY_OT_run_plan(Operator):
         tools = _plan_tools()
         if not isinstance(steps, list) or any(
                 not isinstance(s, dict)
+                or s.get("kind") not in ("button", "tool", "set", "style", "find", "node", "ramp", "grow")
                 or (s.get("kind") in ("button", "tool") and not isinstance(s.get("id"), str))
                 or (s.get("kind") == "button" and s.get("id") not in buttons)
                 or (s.get("kind") == "tool" and s.get("id") not in tools)
+                or (s.get("kind") == "find"
+                    and (len(steps) != 1 or not _valid_find_query(s.get("id"))))
                 for s in steps):
             wm.buddy_plan = wm.buddy_plan_summary = wm.buddy_suggested = ""
             wm.buddy_answer = wm.buddy_plan_report = "This plan contains an unavailable Expert step. Ask for a new plan."
             return {"CANCELLED"}
+        if steps[0].get("kind") == "find":
+            query = steps[0]["id"]
+            _EXPERT_JOB["reviewed_target"] = None
+            wm.buddy_plan = wm.buddy_plan_summary = wm.buddy_suggested = wm.buddy_find = ""
+            wm.buddy_answer = wm.buddy_plan_report = "Checking source links. The scene is unchanged."
+            _expert_job_start("find", _expert_settings(), "", "", extra={"query": query},
+                              worker=lambda: _search_resources(query))
+            return {"FINISHED"}
         done = 0
         notes = []
         fail_at, fail_why = None, ""
@@ -35622,26 +36975,6 @@ class BUDDY_OT_run_plan(Operator):
                         notes.append(snote)
                     if not ok:
                         fail_why = snote
-                elif step["kind"] == "find":
-                    results = _find_resources(step["id"])
-                    if results:
-                        wm.buddy_find = json.dumps(results)
-                        listing = "; ".join(
-                            f"{r['name']} ({r['source']})"
-                            for r in results)
-                        notes.append(
-                            f"Found for '{step['id']}' - every "
-                            f"link checked just now: {listing}. "
-                            "Open Found resources in the Blender Buddy "
-                            "sidebar to visit a link.")
-                        ok = True
-                    else:
-                        fail_why = (
-                            f"no page for '{step['id']}' could be "
-                            "checked and confirmed just now - "
-                            "results are only shown once their "
-                            "links prove real")
-                        ok = False
                 elif step["kind"] == "node":
                     ok, note, why = _exec_node_step(context, step)
                     if note:
@@ -35728,11 +37061,11 @@ class BUDDY_OT_run_plan(Operator):
                 if new_steps:
                     wm.buddy_plan = json.dumps(new_steps)
                     _EXPERT_JOB["reviewed_target"] = (wm.buddy_plan, target)
-                    wm.buddy_plan_summary = summary or wm.buddy_plan_summary
+                    lookup = new_steps[0]["kind"] == "find"
+                    wm.buddy_plan_summary = _FIND_SUMMARY if lookup else summary or wm.buddy_plan_summary
                     wm.buddy_plan_retried = "1"
-                    wm.buddy_plan_report = (
-                        base + " The expert replanned around it - "
-                        "check the new plan below and press Run again.")
+                    wm.buddy_plan_report = base + " " + (_FIND_REVIEW if lookup else
+                        "The expert revised the plan. Review it below and press Run again.")
                     _EXPERT_TIP = "The plan hit a snag; the expert replanned."
                     self.report({"WARNING"}, wm.buddy_plan_report)
                     return {"CANCELLED"}
@@ -35929,6 +37262,8 @@ def _card_layout(geo, minimized=False, notice=False, footer=None):
                       x + w - 32, top - 4)
     lay["btn_close"] = (x + w - 28, top - _CARD_TITLE_H + 4,
                         x + w - 6, top - 4)
+    lay["btn_mode"] = (x + w - 165, top - _CARD_TITLE_H + 4,
+                       x + w - 61, top - 4)
     cy = top - _CARD_TITLE_H
     lay["status"] = (x + _CARD_PAD, cy - _CARD_STATUS_H,
                      x + w - _CARD_PAD, cy)
@@ -35953,6 +37288,10 @@ def _card_layout(geo, minimized=False, notice=False, footer=None):
         lay["btn_clear"] = (x + _CARD_PAD + 140, y + 5,
                             x + _CARD_PAD + 262, y + _CARD_FOOTER_H - 5)
         body_bottom = y + _CARD_FOOTER_H + 4
+    elif footer == "wait":
+        lay["footer"] = (x, y, x + w, y + _CARD_FOOTER_H)
+        lay["btn_stop"] = (x + w - 134, y + 5, x + w - 22, y + _CARD_FOOTER_H - 5)
+        body_bottom = y + _CARD_FOOTER_H + 4
     elif footer == "do":
         lay["footer"] = (x, y, x + w, y + _CARD_FOOTER_H)
         lay["btn_do"] = (x + _CARD_PAD, y + 5,
@@ -35974,8 +37313,8 @@ def _card_hit(layout, mx, my):
             rect[1] <= my <= rect[3]
     if "chip" in layout:
         return "chip" if inside(layout["chip"]) else None
-    for name in ("btn_close", "btn_min", "btn_ask", "btn_run",
-                 "btn_clear", "btn_do", "grip", "field", "title",
+    for name in ("btn_close", "btn_min", "btn_mode", "btn_ask", "btn_run",
+                 "btn_clear", "btn_stop", "btn_do", "grip", "field", "title",
                  "body"):
         if name in layout and inside(layout[name]):
             if name in ("btn_run", "btn_clear") and \
@@ -36036,13 +37375,23 @@ def _card_clamp_scroll(scroll, total, visible):
     return max(0, min(int(scroll), max(0, total - visible)))
 
 
+def _expert_progress_label(job):
+    if job["kind"] == "find":
+        return "Checking resource links"
+    timing = job["timing"]
+    for stage, label in reversed(_CODEX_PROGRESS_LABELS.items()):
+        if stage in timing:
+            return label
+    if "worker_started" in timing:
+        return "Waiting for a reply"
+    return "Preparing the request"
+
+
 def _card_status_text(settings):
-    """The card's status line: the same readiness truth the panel
-    shows, in one line (the panel's full setup words appear in the
-    card's body, exactly as in the panel)."""
+    """Show observed request progress or the selected route's readiness."""
     if _EXPERT_JOB["busy"]:
         elapsed = int(time.monotonic() - _EXPERT_JOB["started"])
-        return f"Waiting for the expert: {elapsed}s of {_EXPERT_JOB['limit']}s. Esc stops waiting."
+        return f"{_expert_progress_label(_EXPERT_JOB)}… {elapsed}s"
     route = _CARD_ROUTES.get(settings.get("service", "KEY"),
                              "AI key")
     if _expert_ready(settings):
@@ -36056,6 +37405,8 @@ def _card_sync_content(context, max_px):
     (report, summary, numbered steps) beats the plain answer; the
     setup message fills the body before any ask on a route that
     isn't ready, so the card explains itself like the panel does."""
+    if _EXPERT_JOB["busy"]:
+        return [], "wait"
     wm = context.window_manager
     settings = _expert_settings()
     plan = []
@@ -36087,7 +37438,7 @@ def _card_sync_content(context, max_px):
             lines += _card_wrap(f"{number}. {label}", max_px)
     elif answer.strip():
         lines = _card_wrap(answer, max_px)
-        if wm.buddy_suggested and wm.buddy_suggested in _expert_buttons():
+        if wm.buddy_suggested and wm.buddy_suggested in _expert_buttons(advice=True):
             footer = "do"
     elif wm.buddy_plan_report.strip():
         lines = _card_wrap(wm.buddy_plan_report, max_px)
@@ -36122,7 +37473,7 @@ def _card_signature(context):
         wm = context.window_manager
         return (bool(_EXPERT_JOB["busy"]), wm.buddy_answer,
                 wm.buddy_plan, wm.buddy_plan_report,
-                wm.buddy_suggested, _EXPERT_TIP, _CARD["open"],
+                wm.buddy_suggested, wm.buddy_agent, _EXPERT_TIP, _CARD["open"],
                 _CARD["focused"], _CARD["text"])
     except Exception:
         return None
@@ -36237,6 +37588,10 @@ def _draw_expert_card():
                      hover=_CARD["hover"] == "btn_min")
         _card_button(shader, lay["btn_close"], "×",
                      hover=_CARD["hover"] == "btn_close")
+        _card_button(shader, lay["btn_mode"],
+                     "Next ask · tasks" if wm.buddy_agent else "Next ask · advice",
+                     hover=_CARD["hover"] == "btn_mode",
+                     accent=wm.buddy_agent, dim=_EXPERT_JOB["busy"])
         # Status line: the readiness truth, one line.
         status_lines = _card_wrap(_card_status_text(settings),
                                   text_w, 10)
@@ -36273,7 +37628,7 @@ def _draw_expert_card():
                            (1.0, 0.85, 0.4, 1.0), r=0)
         _card_button(shader, lay["btn_ask"], "Ask",
                      hover=_CARD["hover"] == "btn_ask", accent=True,
-                     dim=bool(_EXPERT_JOB["busy"]))
+                     dim=_EXPERT_JOB["busy"])
         # Body: the answer / plan lines, scrolled.
         visible_n = lay["body_lines"]
         scroll = _card_clamp_scroll(_CARD["scroll"], len(lines),
@@ -36302,6 +37657,9 @@ def _draw_expert_card():
                          accent=True)
             _card_button(shader, lay["btn_clear"], "Throw away",
                          hover=_CARD["hover"] == "btn_clear")
+        elif footer == "wait":
+            _card_button(shader, lay["btn_stop"], "Stop waiting",
+                         hover=_CARD["hover"] == "btn_stop")
         elif footer == "do":
             act = next((a for a in ACTIONS
                         if a["id"] == wm.buddy_suggested), None)
@@ -36317,6 +37675,11 @@ def _draw_expert_card():
         _card_fill(shader, (grip[2] - 5, grip[1] + 3, grip[2] - 3,
                             grip[3] - 4), (0.45, 0.45, 0.50, 0.9), r=1)
         gpu.state.blend_set("NONE")
+        timing = _EXPERT_JOB["timing"]
+        if _EXPERT_JOB["busy"]:
+            timing.setdefault("progress_drawn", time.monotonic())
+        elif "ui_ready" in timing:
+            timing.setdefault("result_drawn", time.monotonic())
     except Exception:
         pass
 
@@ -36533,13 +37896,26 @@ class BUDDY_OT_expert_card_modal(Operator):
             _CARD["focused"] = False
             _card_tag_redraw()
             return {"RUNNING_MODAL"}
+        if hit == "btn_mode":
+            if not _EXPERT_JOB["busy"]:
+                wm = context.window_manager
+                wm.buddy_agent = not wm.buddy_agent
+                _card_tag_redraw()
+            return {"RUNNING_MODAL"}
         if hit == "btn_ask":
             _card_do_ask(context)
             return {"RUNNING_MODAL"}
+        if hit == "btn_stop":
+            _expert_job_stop_waiting()
+            return {"RUNNING_MODAL"}
         if hit == "btn_run":
             _CARD["scroll"] = 0
+            _CARD["focused"] = False
             try:
-                bpy.ops.buddy.run_plan()
+                steps = json.loads(context.window_manager.buddy_plan)
+                # The Python operator call needs explicit Undo to retain the
+                # modal card's edit as one native history step.
+                bpy.ops.buddy.run_plan("EXEC_DEFAULT", steps[0]["kind"] != "find")
             except Exception:
                 pass
             _card_tag_redraw()
@@ -36553,7 +37929,7 @@ class BUDDY_OT_expert_card_modal(Operator):
             return {"RUNNING_MODAL"}
         if hit == "btn_do":
             sid = context.window_manager.buddy_suggested
-            if sid in _expert_buttons():
+            if sid in _expert_buttons(advice=True):
                 try:
                     bpy.ops.buddy.action(action_id=sid)
                 except Exception:
@@ -36605,6 +37981,8 @@ class BUDDY_OT_expert_card_modal(Operator):
         caret = max(0, min(_CARD["caret"], len(text)))
         if event.type == "ESC":
             _CARD["focused"] = False
+            if _EXPERT_JOB["busy"]:
+                _expert_job_stop_waiting()
             _card_tag_redraw()
             return True
         if event.type in ("RET", "NUMPAD_ENTER"):
@@ -36890,6 +38268,8 @@ def _query_active(context):
 
 
 def _start_screen_active(context):
+    if _own_project_active(context):
+        return False
     ws = getattr(context, "workspace", None)
     return (ws is not None and ws.name == "Buddy Start"
             and not getattr(context.scene, "buddy_tour_started",
@@ -36932,6 +38312,7 @@ class VIEW3D_PT_blender_buddy(Panel):
         global _WRAP_CAP
         _WRAP_CAP = _fit_width(context)
         layout = self.layout
+        _draw_own_project(layout, context)
         if not _query_active(context) and _start_screen_active(context):
             _draw_start(layout, context)
             return
@@ -37062,10 +38443,7 @@ def _draw_now(layout, context):
                   f"bottom.")
 
 
-def _draw_expert(layout, context):
-    wm = context.window_manager
-    layout.prop(wm, "buddy_agent", text="Expert help with tasks")
-    _wrap(layout, "Turn on to review a plan before running it. Turn off for advice.")
+def _draw_expert(layout, _context):
     settings = _expert_settings()
     if not _expert_ready(settings):
         _wrap(layout, _expert_setup_message(settings))
@@ -37188,7 +38566,7 @@ def _poll_not_searching(context):
 
 
 def _poll_tour(context):
-    return (getattr(context.scene, "buddy_tour_started", False)
+    return (not _own_project_active(context) and getattr(context.scene, "buddy_tour_started", False)
             and not _query_active(context))
 
 
@@ -37220,7 +38598,7 @@ VIEW3D_PT_buddy_found_resources = _make_block_panel(
     poll_fn=lambda context: bool(context.window_manager.buddy_find))
 VIEW3D_PT_buddy_search = _make_block_panel(
     "VIEW3D_PT_buddy_search", "What do you want to do?", 100,
-    _draw_search, default_closed=True)
+    _draw_search, poll_fn=lambda context: not _own_project_active(context), default_closed=True)
 VIEW3D_PT_buddy_index = _make_block_panel(
     "VIEW3D_PT_buddy_index", "Everything else Blender can do", 110,
     _draw_index, default_closed=True)
@@ -37446,6 +38824,9 @@ class VIEW3D_PT_buddy_projects(Panel):
         global _WRAP_CAP
         _WRAP_CAP = _fit_width(context)
         layout = self.layout
+        if _own_project_active(context) and context.scene.buddy_tour_started:
+            _wrap(layout, "Your previous guided project is paused while you work on your own project.")
+            return
         if getattr(context.scene, "buddy_tour_started", False):
             pkg = _active_package(context)
             _wrap(layout, f"Running now: {pkg['name']} - its step "
@@ -37536,6 +38917,22 @@ _STEP_SCREENS = {
     ("look_real", 4): ("Buddy Look", None, None, None),
     ("look_real", 5): ("Buddy Finish", "RENDERED", "CAMERA", None),
     ("look_real", 6): ("Buddy Finish", None, None, None),
+    ("material_surfaces", 0): ("Buddy Model", None, None, None),
+    ("material_surfaces", 1): ("Buddy Look", "MATERIAL", None, None),
+    ("material_surfaces", 2): ("Buddy Look", "MATERIAL", None, None),
+    ("lighting_key_fill", 0): ("Buddy Model", None, None, None),
+    ("lighting_key_fill", 1): ("Buddy Look", "RENDERED", None, None),
+    ("lighting_key_fill", 2): ("Buddy Look", "RENDERED", None, None),
+    ("uv_sheet_islands", 0): ("Buddy Model", None, None, None),
+    ("uv_sheet_islands", 1): ("Buddy Model", None, None, None),
+    ("uv_sheet_islands", 2): ("Buddy Look", None, None, None),
+    ("skin_two_bones", 0): ("Buddy Model", None, None, None),
+    ("skin_two_bones", 1): ("Buddy Model", None, None, None),
+    ("skin_two_bones", 2): ("Buddy Model", None, None, None),
+    ("skin_two_bones", 3): ("Buddy Model", None, None, None),
+    ("geometry_repeat", 0): ("Buddy Model", None, None, None),
+    ("geometry_repeat", 1): ("Buddy Model", None, None, None),
+    ("geometry_repeat", 2): ("Buddy Model", None, None, None),
     ("print_ready", 0): ("Buddy Model", None, None, None),
     ("print_ready", 1): ("Buddy Model", None, None, None),
     ("print_ready", 2): ("Buddy Model", None, None, None),
@@ -37891,14 +39288,18 @@ _BUDDY_KEYMAPS = []
 
 def _conduct_spec(context):
     scene = getattr(context, "scene", None)
-    if scene is None or not getattr(scene, "buddy_tour_started",
+    if scene is None or _own_project_active(context) or not getattr(scene, "buddy_tour_started",
                                     False):
         return None, None
     pkg = _active_package(context)
     _checks, current = tour_state(context)
     if current >= len(pkg["steps"]):
-        return (pkg["id"], "done"), ("Buddy Finish", None, None,
-                                      None)
+        # The UV lesson finishes at the layout, not at a render. Keep the
+        # UV workspace visible after a successful unwrap so the learner can
+        # inspect the islands or pack them without being moved away.
+        workspace=("Buddy Look" if pkg["id"]=="uv_sheet_islands" else
+                   "Buddy Model" if pkg["id"] in {"skin_two_bones","geometry_repeat"} else "Buddy Finish")
+        return (pkg["id"], "done"), (workspace, None, None, None)
     return ((pkg["id"], current),
             _STEP_SCREENS.get((pkg["id"], current)))
 
@@ -38613,8 +40014,10 @@ def _buddy_header_draw(self, context):
         row = layout.row(align=True)
         row.operator("buddy.pie", text="Buddy tools",
                      icon="TOOL_SETTINGS")
+        if not _own_project_active(context):
+            row.operator("buddy.own_project_start", text="My project")
         scene = getattr(context, "scene", None)
-        if scene is not None and getattr(
+        if scene is not None and not _own_project_active(context) and getattr(
                 scene, "buddy_tour_started", False):
             pkg = _active_package(context)
             _c, current = tour_state(context)
@@ -39105,7 +40508,12 @@ _COVERAGE_LINES = (
     "it climbs diagonally up and forward, the "
     "top remembered last. They are first "
     "pieces of the craft, not the whole of it.",
-    "The other crafts are not taught yet.",
+    "Materials has its first guided piece: Paint two different surfaces - assign contrasting colours to faces, then compare matte and shiny. Not the whole materials craft.",
+    "Lighting has its first guided piece: Light a shape from two sides - aim one area light and a weaker fill from the other side. Not the whole lighting craft.",
+    "UV layout has its first guided piece: Unwrap a sheet into two texture islands - mark a middle seam, then flatten two non-overlapping islands. Not the whole UV or texturing craft.",
+    "Rigging has its first guided skinning piece: Bend one mesh with two skeleton bones - give one continuous mesh weights and prove its real deformation. Not the whole rigging craft.",
+    "Geometry Nodes has its first guided piece: Repeat a shape with Geometry Nodes - one original mesh, a live graph and three evaluated copies. Not the whole procedural modeling craft.",
+    "The remaining crafts are not taught yet.",
     "Each craft is being added one at a time, taught the "
     "way that craft actually works - a sculpt is not "
     "made the way a model is.",
@@ -39205,7 +40613,253 @@ def _unregister_tools():
 
 
 
-CLASSES = (BUDDY_Preferences, BUDDY_OT_action, BUDDY_OT_run_any,
+# The independent project lane: no lesson or provider is required, no geometry
+# is made for the creator. The .blend owns the project metadata and packed
+# local reference, never a global preferences state.
+def _own_project_active(context):
+    return bool(getattr(getattr(context, "scene", None), "buddy_own_project", False))
+
+
+def _project_mesh(context, obj):
+    if obj is None or obj.type != "MESH" or context.scene.objects.get(obj.name) != obj:
+        return None
+    if obj.library or obj.data.library or not getattr(obj, "is_editable", True) or not getattr(obj.data, "is_editable", True):
+        return None
+    if not obj.data.vertices or not obj.data.polygons:
+        return None
+    return obj
+
+
+class BUDDY_OT_own_project_start(Operator):
+    bl_idname = "buddy.own_project_start"
+    bl_label = "Work on my own project"
+    bl_description = "Use your own scene, goal and reference. Lessons are optional; nothing in your scene is replaced"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        global _EXPERT_TIP
+        context.scene.buddy_own_project = True
+        _CONDUCT["key"] = None
+        context.window_manager.buddy_query = ""
+        _EXPERT_TIP = "Your project. Choose what you want to make; Buddy's tools are here."
+        if getattr(context, "area", None) and context.area.type == "VIEW_3D":
+            context.space_data.show_region_ui = True
+        self.report({"INFO"}, "Your own project is in the Blender Buddy tab.")
+        return {"FINISHED"}
+
+
+class BUDDY_OT_own_project_leave(Operator):
+    bl_idname = "buddy.own_project_leave"
+    bl_label = "Return to other Buddy tools"
+    bl_description = "Keep your project details and scene; return to the available guided tools"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        context.scene.buddy_own_project = False
+        _CONDUCT["key"] = None
+        _conduct_check()
+        return {"FINISHED"}
+
+
+class BUDDY_OT_project_reference(Operator, ImportHelper):
+    bl_idname = "buddy.project_reference"
+    bl_label = "Add my reference image"
+    bl_description = "Choose a local picture to work from. It stays with the Blender file and is not sent to an AI service"
+    filename_ext = ""
+    filter_glob: StringProperty(default="*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.bmp", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return _own_project_active(context) and context.mode == "OBJECT"
+
+    def execute(self, context):
+        path = os.path.abspath(bpy.path.abspath(self.filepath))
+        if not os.path.isfile(path):
+            self.report({"ERROR"}, "Choose an existing image file.")
+            return {"CANCELLED"}
+        image = obj = None
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+            # Blender loads image datablocks lazily: pack() alone also accepts
+            # unreadable bytes. Inspect the actual decoded still before linking.
+            def decoded_still():
+                width, height = image.size[:]
+                if (image.source != "FILE" or image.file_format not in
+                        {"PNG", "JPEG", "WEBP", "TIFF", "BMP"} or
+                        width <= 0 or height <= 0 or len(image.pixels) == 0 or
+                        not image.has_data):
+                    raise RuntimeError("Choose a readable still image (PNG, JPEG, WebP, TIFF or BMP)")
+                return width, height
+
+            dimensions = decoded_still()
+            image.pack()
+            if image.packed_file is None or image.packed_file.size <= 0:
+                raise RuntimeError("The reference could not be packed")
+            # Reload from the packed datablock, not an already-cached preview.
+            # The saved reference must be decodable independently of the file.
+            image.reload()
+            if decoded_still() != dimensions or image.packed_file is None:
+                raise RuntimeError("The packed reference could not be read back")
+            obj = bpy.data.objects.new("My reference", None)
+            obj.empty_display_type = "IMAGE"
+            obj.data = image
+            obj.location = context.scene.cursor.location
+            obj.hide_render = True
+            context.collection.objects.link(obj)
+            context.scene.buddy_project_reference = obj
+        except Exception as exc:
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            if image is not None and not image.users:
+                bpy.data.images.remove(image)
+            self.report({"ERROR"}, f"Could not add the reference: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Local reference added and packed. Move or turn it with Blender's normal tools; your model stays selected.")
+        return {"FINISHED"}
+
+
+class BUDDY_OT_project_check(Operator):
+    bl_idname = "buddy.project_check"
+    bl_label = "Check my picked mesh"
+    bl_description = "Check that your picked object is an editable mesh with faces; this is not a quality judgment"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _own_project_active(context) and context.mode == "OBJECT"
+
+    def execute(self, context):
+        obj = _project_mesh(context, context.object)
+        if obj is None:
+            self.report({"WARNING"}, "Pick your own editable mesh with faces first.")
+            return {"CANCELLED"}
+        context.scene.buddy_project_subject = obj
+        self.report({"INFO"}, f"Editable mesh: {len(obj.data.vertices)} points, {len(obj.data.polygons)} faces. You decide whether it looks right.")
+        return {"FINISHED"}
+
+
+class BUDDY_OT_project_save(Operator, ExportHelper):
+    bl_idname = "buddy.project_save"
+    bl_label = "Save my editable Blender project"
+    bl_description = "Choose where to save a Blender file, including your goal and packed reference"
+    bl_options = {"REGISTER"}
+    filename_ext = ".blend"
+    filter_glob: StringProperty(default="*.blend", options={"HIDDEN"})
+
+    def execute(self, context):
+        if not _own_project_active(context) or not self.filepath:
+            return {"CANCELLED"}
+        return bpy.ops.wm.save_as_mainfile(filepath=bpy.path.abspath(self.filepath))
+
+
+class BUDDY_OT_project_export(Operator, ExportHelper):
+    bl_idname = "buddy.project_export"
+    bl_label = "Export my checked mesh"
+    bl_description = "Choose a GLB file for the checked mesh only, without exporting the reference or unrelated objects"
+    filename_ext = ".glb"
+    filter_glob: StringProperty(default="*.glb", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return (_own_project_active(context) and context.mode == "OBJECT" and
+                _project_mesh(context, context.scene.buddy_project_subject) is not None)
+
+    def execute(self, context):
+        obj = _project_mesh(context, context.scene.buddy_project_subject)
+        if obj is None or context.mode != "OBJECT":
+            self.report({"ERROR"}, "Check an editable mesh first, outside shaping mode.")
+            return {"CANCELLED"}
+        # The user explicitly chooses the single checked asset. Preserve their
+        # real scene selection and do not export the reference, lights or cameras.
+        view = context.view_layer
+        if view.objects.get(obj.name) != obj:
+            self.report({"ERROR"}, "The checked mesh is not in this view.")
+            return {"CANCELLED"}
+        active = view.objects.active
+        selected = tuple(context.selected_objects)
+        try:
+            for other in selected:
+                other.select_set(False)
+            obj.select_set(True)
+            view.objects.active = obj
+            if not obj.select_get() or tuple(context.selected_objects) != (obj,):
+                self.report({"ERROR"}, "Make the checked mesh selectable, then try again.")
+                return {"CANCELLED"}
+            result = bpy.ops.export_scene.gltf(filepath=bpy.path.abspath(self.filepath),
+                                               export_format="GLB", use_selection=True)
+            return result
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            self.report({"ERROR"}, f"Blender could not export this mesh: {exc}")
+            return {"CANCELLED"}
+        finally:
+            for other in tuple(context.selected_objects):
+                other.select_set(False)
+            for other in selected:
+                other.select_set(True)
+            view.objects.active = active
+
+
+class BUDDY_OT_project_goal_to_expert(Operator):
+    bl_idname = "buddy.project_goal_to_expert"
+    bl_label = "Put my goal in the Expert"
+    bl_description = "Copy your project goal to the existing Expert. Nothing is sent until you explicitly ask"
+
+    def execute(self, context):
+        goal = context.scene.buddy_project_goal.strip()
+        if not _own_project_active(context) or not goal:
+            self.report({"WARNING"}, "Write your goal first.")
+            return {"CANCELLED"}
+        context.window_manager.buddy_ask = goal
+        bpy.ops.buddy.expert_card_open()
+        return {"FINISHED"}
+
+
+def _draw_own_project(layout, context):
+    scene = context.scene
+    box = layout.box()
+    box.label(text="My own project")
+    if not _own_project_active(context):
+        _wrap(box, "Make or edit your own thing. Lessons and an AI connection are optional.")
+        box.operator("buddy.own_project_start", text="Work on my own project")
+        return
+    box.prop(scene, "buddy_project_goal", text="What are you making?")
+    _wrap(box, "Make changes yourself with Buddy's available tools; check and save your own result.")
+    if context.mode == "OBJECT":
+        box.operator("buddy.project_reference", text="Add my reference image")
+    ref = scene.buddy_project_reference
+    if ref is not None and scene.objects.get(ref.name) == ref and ref.type == "EMPTY" and ref.data:
+        _wrap(box, "Local reference: " + ref.data.name)
+    else:
+        _wrap(box, "A reference is optional. Start with what you already have or add a shape.")
+    box.prop(context.window_manager, "buddy_query", text="Find a tool")
+    query = context.window_manager.buddy_query.strip()
+    if query:
+        hits = search_actions(query, available_only=True, context=context)
+        for action in hits[:10]:
+            _draw_action(box, action, context.window_manager.buddy_show_real)
+        if not hits:
+            _wrap(box, "No matching tool is usable right now. Pick a shape or try another everyday word.")
+    if context.mode == "OBJECT":
+        box.operator("buddy.project_check")
+    subject = _project_mesh(context, scene.buddy_project_subject)
+    if subject is not None:
+        _wrap(box, f"Checked mesh: {subject.name} — {len(subject.data.vertices)} points, {len(subject.data.polygons)} faces.")
+        box.operator("buddy.project_export")
+    else:
+        _wrap(box, "When you have a mesh, pick it and check it before exporting.")
+    box.operator("buddy.project_save")
+    if scene.buddy_project_goal.strip():
+        box.operator("buddy.project_goal_to_expert")
+    box.operator("buddy.open_prefs", text="Optional Expert connection settings")
+    if scene.buddy_tour_started:
+        _wrap(box, "Your previous lesson is paused; its state has not been reset.")
+    box.operator("buddy.own_project_leave")
+
+
+CLASSES = (BUDDY_Preferences, BUDDY_OT_own_project_start, BUDDY_OT_own_project_leave,
+           BUDDY_OT_project_reference, BUDDY_OT_project_check, BUDDY_OT_project_save,
+           BUDDY_OT_project_export, BUDDY_OT_project_goal_to_expert,
+           BUDDY_OT_action, BUDDY_OT_run_any,
            BUDDY_OT_tour_start, BUDDY_OT_tour_hide, BUDDY_OT_tour_do,
            BUDDY_OT_open_prefs, BUDDY_OT_ask_expert, BUDDY_OT_run_plan,
            BUDDY_OT_clear_plan, BUDDY_OT_test_expert,
@@ -39242,6 +40896,10 @@ def register():
                     "plain-words button, so you learn them as you go",
         default=True,
     )
+    bpy.types.Scene.buddy_own_project = BoolProperty(name="My own project", default=False)
+    bpy.types.Scene.buddy_project_goal = StringProperty(name="My project goal", default="", maxlen=512)
+    bpy.types.Scene.buddy_project_reference = PointerProperty(type=bpy.types.Object, name="My reference image")
+    bpy.types.Scene.buddy_project_subject = PointerProperty(type=bpy.types.Object, name="My checked mesh")
     bpy.types.Scene.buddy_tour_package = StringProperty(
         name="Guided project",
         description="Which guided project is active in the panel",
@@ -39416,7 +41074,8 @@ def unregister():
                  "buddy_find", "buddy_muted"):
         if hasattr(bpy.types.WindowManager, attr):
             delattr(bpy.types.WindowManager, attr)
-    for attr in ("buddy_tour_started", "buddy_show_lesson",
+    for attr in ("buddy_own_project", "buddy_project_goal", "buddy_project_reference", "buddy_project_subject",
+                 "buddy_tour_started", "buddy_show_lesson",
                  "buddy_tour_epoch", "buddy_render_done",
                  "buddy_final_render_done", "buddy_tour_package"):
         if hasattr(bpy.types.Scene, attr):

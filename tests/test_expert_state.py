@@ -36,8 +36,11 @@ try:
     row.operator.assert_called_once_with("buddy.expert_card_open", text="Open Buddy Expert")
     settings = Mock()
     bb._draw_expert(settings, bpy.context)
-    settings.prop.assert_called_once_with(bpy.context.window_manager, "buddy_agent",
-                                         text="Expert help with tasks")
+    # Task mode is controlled in the Expert card itself.
+    settings.prop.assert_not_called()
+    layout = bb._card_layout((10, 20, 500, 400))
+    x0, y0, x1, y1 = layout["btn_mode"]
+    assert bb._card_hit(layout, (x0+x1)/2, (y0+y1)/2) == "btn_mode"
     settings.operator.assert_called_once_with("buddy.open_prefs", text="Expert connection settings")
     bb._CARD.update(open=False)
     assert bpy.ops.buddy.expert_card_open() == {"FINISHED"}
