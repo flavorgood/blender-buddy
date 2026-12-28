@@ -51,7 +51,7 @@ from bpy.types import AddonPreferences, Menu, Operator, Panel, WorkSpaceTool
 bl_info = {
     "name": "Blender Buddy - Blender in Plain Words",
     "author": "Blender Buddy prototype",
-    "version": (3, 85, 0),
+    "version": (3, 86, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N key) > Blender Buddy tab",
     "description": "Put the power in the hands of average people who can't spend 10k hours learning a skill: Blender "
@@ -38467,6 +38467,37 @@ def _draw_found_resources(layout, context):
             op.url = r["url"]
 
 
+def _draw_search_edit_prerequisite(layout, context, query, show_real):
+    """Explain the best matching shaping tool when its mode is unavailable.
+
+    The actual unavailable tool stays hidden. Only an explicit click of
+    the existing mode-switch action can change the user's scene.
+    """
+    ranked = search_actions(query)
+    if not ranked:
+        return
+    best = ranked[0]
+    if best.get("needs") != "edit" or _action_available(best, context):
+        return
+
+    _wrap(layout, f"{best['real']} needs Edit Mode.")
+    obj = context.object
+    mesh = (obj is not None and obj.type == "MESH"
+            and obj.data is not None and obj.select_get()
+            and obj.is_editable and obj.data.is_editable)
+    start = ACTIONS_BY_ID["start_shaping"]
+    if (mesh and context.mode == "OBJECT"
+            and _action_available(start, context)
+            and bpy.ops.object.mode_set.poll()):
+        _draw_action(layout, start, show_real)
+    elif not mesh:
+        _wrap(layout, "Pick an editable mesh first, then enter Edit Mode.")
+    elif context.mode != "OBJECT":
+        _wrap(layout, "Return to Object Mode, then enter Edit Mode.")
+    else:
+        _wrap(layout, "Enter Edit Mode when Blender allows shaping.")
+
+
 def _draw_search(layout, context):
     wm = context.window_manager
     show_real = getattr(wm, "buddy_show_real", True)
@@ -38477,6 +38508,7 @@ def _draw_search(layout, context):
     layout.prop(wm, "buddy_query", text="")
     query = getattr(wm, "buddy_query", "")
     if query.strip():
+        _draw_search_edit_prerequisite(layout, context, query, show_real)
         hits = search_actions(query, available_only=True,
                               context=context)
         if hits:
@@ -40834,6 +40866,8 @@ def _draw_own_project(layout, context):
     box.prop(context.window_manager, "buddy_query", text="Find a tool")
     query = context.window_manager.buddy_query.strip()
     if query:
+        _draw_search_edit_prerequisite(box, context, query,
+                                       context.window_manager.buddy_show_real)
         hits = search_actions(query, available_only=True, context=context)
         for action in hits[:10]:
             _draw_action(box, action, context.window_manager.buddy_show_real)
